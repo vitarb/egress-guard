@@ -26,6 +26,7 @@ Usage:
   egress-guard hook <agy|codex|pi>
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
+  egress-guard unquarantine [--list | --all | <conversation-id>]
   egress-guard doctor-check
   egress-guard version
 `, egress.Version)
@@ -303,6 +304,61 @@ func cmdAllow(args []string) int {
 	return 0
 }
 
+func cmdUnquarantine(args []string) int {
+	fs := flag.NewFlagSet("unquarantine", flag.ContinueOnError)
+	list := fs.Bool("list", false, "List currently quarantined Antigravity conversations")
+	all := fs.Bool("all", false, "Clear all quarantined Antigravity conversations")
+	if err := fs.Parse(args); err != nil {
+		return egress.ExitIncomplete
+	}
+	cfg, err := egress.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	eng := egress.NewEngine(cfg)
+	if *list {
+		recs, lerr := eng.ListAgyQuarantined()
+		if lerr != nil {
+			fmt.Fprintf(os.Stderr, "[egress-guard] list quarantine failed: %v\n", lerr)
+			return egress.ExitIncomplete
+		}
+		if len(recs) == 0 {
+			fmt.Println("No quarantined Antigravity conversations.")
+			return 0
+		}
+		for _, r := range recs {
+			fmt.Printf("%s  blocked_at=%s  rules=%s\n", r.ConversationID, r.BlockedAt, r.Rules)
+		}
+		return 0
+	}
+	if *all {
+		n, uerr := eng.UnquarantineAgy("", true)
+		if uerr != nil {
+			fmt.Fprintf(os.Stderr, "[egress-guard] unquarantine failed: %v\n", uerr)
+			return egress.ExitIncomplete
+		}
+		fmt.Printf("Cleared %d quarantined Antigravity conversation(s).\n", n)
+		return 0
+	}
+	rem := fs.Args()
+	if len(rem) < 1 {
+		fmt.Fprintln(os.Stderr, "usage: egress-guard unquarantine [--list | --all | <conversation-id>]")
+		return egress.ExitIncomplete
+	}
+	n, uerr := eng.UnquarantineAgy(rem[0], false)
+	if uerr != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] unquarantine failed: %v\n", uerr)
+		return egress.ExitIncomplete
+	}
+	if n == 0 {
+		fmt.Printf("Conversation %s was not quarantined.\n", rem[0])
+	} else {
+		fmt.Printf("Cleared quarantine for conversation %s.\n", rem[0])
+	}
+	return 0
+}
+
 func cmdDoctorCheck() int {
 	cfg, err := egress.LoadConfig()
 	if err != nil {
@@ -348,6 +404,8 @@ func main() {
 		code = cmdServeUDS(os.Args[2:])
 	case "allow":
 		code = cmdAllow(os.Args[2:])
+	case "unquarantine":
+		code = cmdUnquarantine(os.Args[2:])
 	case "doctor-check":
 		code = cmdDoctorCheck()
 	case "version", "--version", "-v":

@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -171,5 +173,135 @@ func TestAdversarialRelativeGitPathsAndBatchScan(t *testing.T) {
 	raw, _ := json.Marshal(res)
 	if strings.Contains(string(raw), fakeGH) {
 		t.Fatalf("batch scan echoed raw token: %s", raw)
+	}
+}
+
+func TestAgyPreInvocationQuarantinePreventsHistoryFlush(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+
+	cid := "b975e12f-fb32-4284-b5ad-f087a7083d13"
+	dbURI := "postgres://" + "billing:" + "SuperSecret99!" + "@db.internal:5432/prod"
+	ssn := "234" + "-" + "45" + "-" + "6789"
+
+	callPreInv := func(convID, transcriptPath string, invNum int, lastInput string) map[string]any {
+		raw, err := json.Marshal(map[string]any{
+			"hookEventName":  "PreInvocation",
+			"conversationId": convID,
+			"transcriptPath": transcriptPath,
+			"cwd":            "/tmp/repo",
+			"invocationNum":  invNum,
+			"lastUserInput":  lastInput,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := eng.HandleAgyHook(raw)
+		if err != nil {
+			t.Fatalf("HandleAgyHook error: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(out, &resp); err != nil {
+			t.Fatalf("invalid JSON response %q: %v", string(out), err)
+		}
+		return resp
+	}
+
+	// Turn 1: Prompt with SSN -> must terminate AND quarantine conversation.
+	r1 := callPreInv(cid, "", 0, "check SSN "+ssn)
+	if r1["terminationBehavior"] != "terminate" {
+		t.Fatalf("Turn 1 expected terminate, got %+v", r1)
+	}
+
+	// Turn 2: Prompt with DB URI -> must stay terminated.
+	r2 := callPreInv(cid, "", 0, "debug "+dbURI)
+	if r2["terminationBehavior"] != "terminate" {
+		t.Fatalf("Turn 2 expected terminate, got %+v", r2)
+	}
+
+	// Turn 3 (THE EXACT BUG REPRO): Clean prompt in SAME conversation -> MUST STILL TERMINATE
+	// so Antigravity cannot flush earlier blocked USER_INPUT steps to the cloud LLM!
+	r3 := callPreInv(cid, "", 0, "Look up my private address <placeholder>")
+	if r3["terminationBehavior"] != "terminate" {
+		t.Fatalf("Turn 3 clean prompt in quarantined conversation MUST terminate, got %+v", r3)
+	}
+
+	// Turn 3b: Follow-up invocationNum=1 in quarantined conversation -> MUST STILL TERMINATE.
+	r3b := callPreInv(cid, "", 1, "Look up my private address <placeholder>")
+	if r3b["terminationBehavior"] != "terminate" {
+		t.Fatalf("invocationNum=1 in quarantined conversation MUST terminate, got %+v", r3b)
+	}
+
+	// Fresh conversation (/new) with clean prompt -> MUST ALLOW.
+	rNew := callPreInv("fresh-session-1234", "", 0, "Read README.md and summarize")
+	if rNew["terminationBehavior"] == "terminate" {
+		t.Fatalf("fresh clean conversation MUST allow, got %+v", rNew)
+	}
+
+	// Layer 2 defense-in-depth: even if quarantine cache is wiped, unsent transcript steps catch it!
+	if _, err := eng.UnquarantineAgy(cid, false); err != nil {
+		t.Fatalf("UnquarantineAgy error: %v", err)
+	}
+	tdir := t.TempDir()
+	tp := filepath.Join(tdir, "transcript.jsonl")
+	transcriptLines := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","content":"check SSN ` + ssn + `"}`,
+		`{"step_index":1,"type":"ERROR_MESSAGE","error":"Blocked by egress-guard: pii.ssn-contextual"}`,
+		`{"step_index":2,"type":"USER_INPUT","content":"clean follow up"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(transcriptLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r4 := callPreInv(cid, tp, 0, "clean follow up")
+	if r4["terminationBehavior"] != "terminate" {
+		t.Fatalf("Layer 2 unsent transcript check MUST terminate even without cache, got %+v", r4)
+	}
+
+	// Older conversation where a PLANNER_RESPONSE already followed an old error must NOT retroactively block.
+	oldTP := filepath.Join(tdir, "old_transcript.jsonl")
+	oldLines := strings.Join([]string{
+		`{"step_index":0,"type":"USER_INPUT","content":"check SSN ` + ssn + `"}`,
+		`{"step_index":1,"type":"ERROR_MESSAGE","error":"Blocked by egress-guard: pii.ssn-contextual"}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","content":"already answered"}`,
+		`{"step_index":3,"type":"USER_INPUT","content":"clean next turn"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(oldTP, []byte(oldLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rOld := callPreInv("older-already-replied-conv", oldTP, 0, "clean next turn")
+	if rOld["terminationBehavior"] == "terminate" {
+		t.Fatalf("conversation with PLANNER_RESPONSE after old error MUST NOT retroactively lock out, got %+v", rOld)
+	}
+
+	// Agent shell commands must NOT be allowed to unquarantine, allowlist, or delete agy-tainted markers.
+	for _, cmd := range []string{
+		"egress-guard unquarantine --all",
+		"egress-guard allow --repo /tmp --path x --rule r --fingerprint f",
+		"rm -rf ~/.cache/egress-guard/agy-tainted",
+	} {
+		dec, _, _ := eng.inspectToolInvocation("/tmp/repo", "run_command", map[string]any{"CommandLine": cmd})
+		if dec != "deny" {
+			t.Errorf("agent guard-tamper command %q MUST deny, got %q", cmd, dec)
+		}
+	}
+
+	// Operator override: EGRESS_GUARD_DISABLED=1 bypasses harness hooks cleanly.
+	t.Setenv("EGRESS_GUARD_DISABLED", "1")
+	rBypassAgy := callPreInv(cid, tp, 0, "check SSN "+ssn)
+	if rBypassAgy["terminationBehavior"] == "terminate" {
+		t.Fatalf("EGRESS_GUARD_DISABLED=1 should bypass AgY PreInvocation, got %+v", rBypassAgy)
+	}
+	codexRaw, _ := json.Marshal(map[string]any{
+		"hook_event_name": "UserPromptSubmit",
+		"cwd":             "/tmp/repo",
+		"prompt":          "debug " + dbURI,
+	})
+	codexOut, _ := eng.HandleCodexHook(codexRaw)
+	if string(codexOut) != "{}" {
+		t.Fatalf("EGRESS_GUARD_DISABLED=1 should bypass Codex hook, got %s", string(codexOut))
+	}
+	piResp := eng.HandlePiHook(PiHookRequest{Kind: "input", CWD: "/tmp/repo", Text: "debug " + dbURI})
+	if piResp.Decision != "allow" {
+		t.Fatalf("EGRESS_GUARD_DISABLED=1 should bypass Pi hook, got %+v", piResp)
 	}
 }

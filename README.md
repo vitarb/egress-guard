@@ -49,9 +49,20 @@ egress-guard doctor-check
 
 ### 2. Cloud Coding Agents
 
-- **Antigravity (`~/.gemini/config/hooks.json`):** Wire `PreToolUse` (`matcher: "*"`) and `PreInvocation` to `egress-guard hook agy`.
+- **Antigravity (`~/.gemini/config/hooks.json`):** Wire `PreToolUse` (`matcher: "*"`) and `PreInvocation` to `egress-guard hook agy`. Because Antigravity retains rejected `USER_INPUT` steps in its trajectory after `PreInvocation` terminates a turn, `egress-guard` automatically quarantines a conversation once a prompt is blocked (backed by both a persistent quarantine marker and unsent-transcript inspection) so later clean messages cannot flush earlier blocked prompts to the cloud. Start a fresh session (`/new`) to continue safely, or run `egress-guard unquarantine [--list | --all | <conversation-id>]` manually if needed.
 - **Codex (`~/.codex/hooks.json`):** Wire `UserPromptSubmit`, `PreToolUse` (`matcher: "*"`), and `PostToolUse` (`matcher: "*"`) to `egress-guard hook codex`.
 - **Pi (`~/.pi/agent/extensions/egress-guard.ts`):** Symlink `integrations/pi/egress-guard.ts`; managed local loopback endpoints in `~/.pi/agent/models.json` bypass cloud gating automatically.
+
+#### Operator Emergency Override (Harness Sessions)
+
+- To run a single interactive harness session without `egress-guard` hooks (for example during testing or recovery), launch the harness with `EGRESS_GUARD_DISABLED=1`:
+  ```bash
+  EGRESS_GUARD_DISABLED=1 agy
+  EGRESS_GUARD_DISABLED=1 codex
+  EGRESS_GUARD_DISABLED=1 pi
+  ```
+- `EGRESS_GUARD_DISABLED=1` applies only to harness hooks (`agy`, `codex`, `pi`), where it is inherited from the parent terminal environment and cannot be set by the agent. Git hooks intentionally ignore `EGRESS_GUARD_DISABLED=1` (use `git commit --no-verify` / `git push --no-verify` for manual Git overrides).
+- Additional narrow overrides: `EGRESS_GUARD_NO_PRIVATE=1` skips `pii-private.toml` only; `EGRESS_GUARD_FAIL_OPEN=1` makes Pi fail open only on scanner/UDS transport errors.
 
 ### 3. CLI Scanning
 
