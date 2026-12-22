@@ -1,7 +1,7 @@
 package egress
 
 // Version identifies this scanner build for scan-cache invalidation.
-const Version = "0.2.0"
+const Version = "0.2.1"
 
 // Exit codes distinguish clean, blocked, and incomplete/error outcomes visibly.
 const (

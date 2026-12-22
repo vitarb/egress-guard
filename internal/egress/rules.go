@@ -28,8 +28,9 @@ var (
 		`\b(?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://([^\s:/@'"]+):([^\s/'"]{4,})@([^\s/@'"]+)`,
 	)
 
-	// Candidate payment card sequences (13-19 digits with optional uniform spaces or dashes).
+	// Candidate payment card sequences (13-19 digits with optional spaces or dashes).
 	reCardCandidate = regexp.MustCompile(`(?:\b|[^\dA-Fa-f])((?:\d[ -]?){13,19})(?:\b|[^\dA-Fa-f])`)
+	reCardGrouped   = regexp.MustCompile(`^(?:\d{4}(?:-\d{4}){3}|\d{4}(?: \d{4}){3}|\d{4}-\d{6}-\d{5}|\d{4} \d{6} \d{5})$`)
 	reCardContext   = regexp.MustCompile(`(?i)\b(?:card|credit|debit|visa|mastercard|amex|discover|pan|cvv|cvc|expir|billing|payment)\b`)
 
 	// Contextual US SSN (valid area/group/serial bounds; requires nearby context).
@@ -51,8 +52,8 @@ var (
 	// Candidate phone sequences (10-15 digits with common separators; applied after Unicode dash/space norm).
 	rePhoneLike = regexp.MustCompile(`(?:\+?\d[\d\s().-]{8,20}\d)`)
 
-	// Linux procfs environment pseudo-files.
-	reProcEnviron = regexp.MustCompile(`^/proc/(?:self|thread-self|\d+)/environ$`)
+	// Linux procfs environment pseudo-files (covers self, thread-self, numeric PIDs, and shell-expanded $$/$PPID).
+	reProcEnviron = regexp.MustCompile(`^/proc/[^/]+/environ$`)
 )
 
 var (
@@ -60,9 +61,6 @@ var (
 	sensitiveBasenameExact = map[string]bool{
 		".env":                                 true,
 		".envrc":                               true,
-		"auth.json":                            true,
-		"service.json":                         true,
-		"swarm.toml":                           true,
 		".netrc":                               true,
 		"_netrc":                               true,
 		".npmrc":                               true,
@@ -546,6 +544,93 @@ func validIBAN(raw string) bool {
 	return rem.Int64() == 1
 }
 
+func isLoopbackHost(hostPort string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostPort))
+	if idx := strings.IndexByte(h, '/'); idx >= 0 {
+		h = h[:idx]
+	}
+	if strings.HasPrefix(h, "[") {
+		if end := strings.IndexByte(h, ']'); end > 0 {
+			h = h[1:end]
+		}
+	} else if idx := strings.LastIndexByte(h, ':'); idx >= 0 {
+		h = h[:idx]
+	}
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+func isLoopbackSameUserPass(hostPort, user, pw string) bool {
+	return isLoopbackHost(hostPort) && user != "" && strings.EqualFold(strings.TrimSpace(user), strings.TrimSpace(pw))
+}
+
+var addressAbbrevMap = map[string]string{
+	"street":    "st",
+	"avenue":    "ave",
+	"road":      "rd",
+	"drive":     "dr",
+	"lane":      "ln",
+	"court":     "ct",
+	"boulevard": "blvd",
+	"terrace":   "ter",
+	"place":     "pl",
+	"circle":    "cir",
+	"parkway":   "pkwy",
+	"highway":   "hwy",
+	"apartment": "apt",
+	"suite":     "ste",
+	"unit":      "apt",
+}
+
+// normalizeAddress strips commas/periods/hashes, normalizes Unicode/case/whitespace,
+// and canonicalizes common street and unit abbreviations so formatting variations still match.
+func normalizeAddress(s string) string {
+	s = normalizeUnicodeText(s)
+	var cleaned strings.Builder
+	cleaned.Grow(len(s))
+	for _, r := range strings.ToLower(s) {
+		switch r {
+		case ',', '.', ';':
+			cleaned.WriteByte(' ')
+		case '#':
+			cleaned.WriteString(" apt ")
+		default:
+			if unicode.IsSpace(r) {
+				cleaned.WriteByte(' ')
+			} else {
+				cleaned.WriteRune(r)
+			}
+		}
+	}
+	fields := strings.Fields(cleaned.String())
+	for i, f := range fields {
+		if repl, ok := addressAbbrevMap[f]; ok {
+			fields[i] = repl
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
+func expandAddressNeedles(raw string) []string {
+	full := normalizeAddress(raw)
+	if len(full) < 6 {
+		return nil
+	}
+	out := []string{full}
+	// If the user configured a multi-part comma-separated address (including optional leading
+	// unit like "Apt 5, 742 Evergreen Terrace, Springfield, IL 62704"), also index the first
+	// street-number + street-name segment so partial mentions are caught too.
+	if strings.Contains(raw, ",") {
+		for _, part := range strings.Split(raw, ",") {
+			core := normalizeAddress(part)
+			if len(core) >= 6 && core != full && core[0] >= '0' && core[0] <= '9' && strings.Contains(core, " ") {
+				out = append(out, core)
+				break
+			}
+		}
+	}
+	return out
+}
+
 func isPlaceholderPassword(pw string) bool {
 	low := strings.ToLower(strings.TrimSpace(pw))
 	if strings.HasPrefix(low, "${") || strings.HasPrefix(low, "<") || strings.HasPrefix(low, "$") {
@@ -698,8 +783,10 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 
 	// 2. Credential-bearing database/broker URIs (all profiles -> block).
 	for _, m := range reDBURI.FindAllStringSubmatchIndex(text, -1) {
+		user := text[m[2]:m[3]]
 		pw := text[m[4]:m[5]]
-		if isPlaceholderPassword(pw) {
+		host := text[m[6]:m[7]]
+		if isPlaceholderPassword(pw) || isLoopbackSameUserPass(host, user, pw) {
 			continue
 		}
 		add("secret.db-uri-password", "secret", "Database or broker URI containing embedded password", ActionBlock, m[0], text[m[0]:m[1]])
@@ -712,8 +799,8 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 		if !plausibleIssuer(digits) || !luhnValid(digits) {
 			continue
 		}
-		hasSep := strings.ContainsAny(raw, " -")
-		if !hasSep {
+		// Context-free matching only for standard 4-4-4-4 / Amex 4-6-5 grouping so SVG paths & numeric tables never FP.
+		if !reCardGrouped.MatchString(raw) {
 			win := contextWindow(text, m[2], m[3], 120)
 			if !reCardContext.MatchString(win) {
 				continue
@@ -808,17 +895,17 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 		}
 	}
 	if len(cfg.Private.Addresses) > 0 {
-		normDoc := normalizePhrase(text)
+		normDoc := normalizeAddress(text)
 		for _, addr := range cfg.Private.Addresses {
-			na := normalizePhrase(addr)
-			if len(na) < 6 {
-				continue
-			}
-			if strings.Contains(normDoc, na) {
-				ln := findLineMatching(text, func(line string) bool {
-					return strings.Contains(normalizePhrase(line), na)
-				})
-				addAtLine("pii.private-address", "pii", "Configured private street address", ActionBlock, ln, na)
+			needles := expandAddressNeedles(addr)
+			for _, na := range needles {
+				if findWordMatch(normDoc, na) >= 0 {
+					ln := findLineMatching(text, func(line string) bool {
+						return findWordMatch(normalizeAddress(line), na) >= 0
+					})
+					addAtLine("pii.private-address", "pii", "Configured private street address", ActionBlock, ln, na)
+					break
+				}
 			}
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -392,6 +393,63 @@ func cmdDoctorCheck() int {
 		return egress.ExitIncomplete
 	}
 	fmt.Printf("OK: egress-guard %s blocked %d synthetic finding(s) with zero raw secret echo\n", egress.Version, len(res.Findings))
+
+	// Environment & hook wiring status summary (strictly read-only, never prints secret values).
+	home, _ := os.UserHomeDir()
+	pdfStatus := "missing (install poppler-utils for PDF inspection)"
+	if p, err := exec.LookPath("pdftotext"); err == nil {
+		pdfStatus = "ready (" + p + ")"
+	}
+	fmt.Printf("  pdftotext:     %s\n", pdfStatus)
+
+	privStatus := "not configured (optional)"
+	if info, err := os.Stat(cfg.PrivatePath); err == nil {
+		perm := info.Mode().Perm()
+		if perm&0o077 != 0 {
+			privStatus = fmt.Sprintf("WARN loose permissions %04o (run chmod 600)", perm)
+		} else {
+			privStatus = fmt.Sprintf("configured (mode %04o)", perm)
+		}
+	}
+	fmt.Printf("  pii-private:   %s\n", privStatus)
+
+	gitHooks := []string{}
+	if out, err := exec.Command("git", "config", "--global", "--get-regexp", `^hook\.egress-guard`).Output(); err == nil {
+		for _, ln := range strings.Split(string(out), "\n") {
+			if strings.Contains(ln, ".event ") {
+				fields := strings.Fields(ln)
+				if len(fields) >= 2 {
+					gitHooks = append(gitHooks, fields[1])
+				}
+			}
+		}
+	}
+	if len(gitHooks) > 0 {
+		fmt.Printf("  git hooks:     %s\n", strings.Join(gitHooks, ", "))
+	} else {
+		fmt.Printf("  git hooks:     none configured in ~/.gitconfig\n")
+	}
+
+	checkWired := func(label, p, needle string) {
+		if b, err := os.ReadFile(p); err == nil && strings.Contains(string(b), needle) {
+			fmt.Printf("  %-14s wired (%s)\n", label+":", filepath.Base(p))
+		} else {
+			fmt.Printf("  %-14s not wired\n", label+":")
+		}
+	}
+	if home != "" {
+		checkWired("Antigravity", filepath.Join(home, ".gemini", "config", "hooks.json"), "egress-guard")
+		checkWired("Claude Code", filepath.Join(home, ".claude", "settings.json"), "egress-guard")
+		checkWired("Codex", filepath.Join(home, ".codex", "hooks.json"), "egress-guard")
+		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "extensions", "egress-guard.ts")); err == nil {
+			fmt.Printf("  %-14s wired (egress-guard.ts)\n", "Pi:")
+		} else {
+			fmt.Printf("  %-14s not wired\n", "Pi:")
+		}
+	}
+	if recs, err := eng.ListQuarantinedSessions(); err == nil && len(recs) > 0 {
+		fmt.Printf("  quarantined:   %d session(s) (run `egress-guard unquarantine --list`)\n", len(recs))
+	}
 	return 0
 }
 

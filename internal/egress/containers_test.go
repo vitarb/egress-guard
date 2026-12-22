@@ -371,3 +371,64 @@ func TestGitPreCommitPreservesArchiveMemberFindings(t *testing.T) {
 		t.Fatalf("expected bundle.zip::.env finding to survive Git dedupe, got %+v", res.Findings)
 	}
 }
+
+func TestDeepSeekV02ContainerAndShellHardening(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+	tok := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+	dbURI := "postgres" + "://svcuser:Tr0ub4dor99!@db.example.internal:5432/prod"
+	ssn := "123" + "-" + "45" + "-" + "6789"
+
+	// 1. DOCX XML attribute secret & .rels Target URI secret MUST both block.
+	docxAttr := buildTestZIP(t, map[string][]byte{
+		"word/document.xml":           []byte(`<w:document><w:body><w:customXml w:val="` + tok + `"/></w:body></w:document>`),
+		"word/_rels/document.xml.rels": []byte(`<Relationships><Relationship Id="rId1" Target="` + dbURI + `"/></Relationships>`),
+	}, false)
+	resAttr, err := eng.ScanContent(context.Background(), docxAttr, "/repo", "attrs.docx", "", ScanOptions{Profile: ProfileCloudSession})
+	if err != nil {
+		t.Fatalf("ScanContent docxAttr error: %v", err)
+	}
+	foundTok, foundDB := false, false
+	for _, f := range resAttr.Findings {
+		if f.Action == ActionBlock && strings.Contains(f.Location, "word/document.xml") {
+			foundTok = true
+		}
+		if f.Action == ActionBlock && strings.Contains(f.Location, "document.xml.rels") {
+			foundDB = true
+		}
+	}
+	if !foundTok || !foundDB {
+		t.Fatalf("expected both DOCX XML attribute token and .rels URI to block, got foundTok=%v foundDB=%v findings=%+v", foundTok, foundDB, resAttr.Findings)
+	}
+
+	// 2. Shell container readers: python3 -c zipfile, python3 -m zipfile, base64, dd if=.
+	td := t.TempDir()
+	zipPath := filepath.Join(td, "secret.zip")
+	if err := os.WriteFile(zipPath, buildTestZIP(t, map[string][]byte{"a.txt": []byte("token=" + tok + "\n")}, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pdfPath := filepath.Join(td, "statement.pdf")
+	if err := os.WriteFile(pdfPath, buildTestPDF(t, "Taxpayer SSN "+ssn, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	shellProbes := []string{
+		`python3 -c "import zipfile; print(zipfile.ZipFile('secret.zip').read('a.txt'))"`,
+		`python3 -m zipfile -e secret.zip .`,
+		`base64 secret.zip`,
+		`dd if=secret.zip`,
+	}
+	if _, err := exec.LookPath("pdftotext"); err == nil {
+		shellProbes = append(shellProbes,
+			`base64 statement.pdf`,
+			`dd if=statement.pdf`,
+			`python3 -c "from pypdf import PdfReader; print(PdfReader('statement.pdf').pages[0].extract_text())"`,
+		)
+	}
+	for _, cmd := range shellProbes {
+		dec, reason, _ := eng.inspectToolInvocation(td, "run_command", map[string]any{"CommandLine": cmd})
+		if dec != "deny" {
+			t.Errorf("container shell probe %q expected deny, got %s (%s)", cmd, dec, reason)
+		}
+	}
+}

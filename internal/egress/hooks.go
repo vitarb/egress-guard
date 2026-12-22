@@ -363,8 +363,8 @@ var (
 	// Ambiguous sensitive directories that warrant interactive force_ask in Antigravity.
 	reAmbiguousConfigAccess = regexp.MustCompile(`(?i)(?:~/.config/|/\.config/(?:gh|opencode|egress-guard)|~/.aws/|~/.ssh/|~/.kube/)`)
 
-	// Inline interpreter file-open patterns (python -c, node -e, ruby -e, perl -e, php -r).
-	reInlineCodeFileAccess = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path)\s*\(\s*['"]([^'"]+)['"]`)
+	// Inline interpreter file/archive-open patterns (python -c, node -e, ruby -e, perl -e, php -r).
+	reInlineCodeFileAccess = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path|ZipFile|PdfReader)\s*\(\s*['"]([^'"]+)['"]`)
 )
 
 func expandUserPath(p string) string {
@@ -394,7 +394,7 @@ func isReadStyleTool(toolName string) bool {
 
 func isContainerReadingCmd(cmdBase string) bool {
 	switch cmdBase {
-	case "pdftotext", "pdfinfo", "unzip", "zipinfo", "zcat", "gzcat", "gunzip", "gzip", "tar", "strings", "cat", "head", "tail", "less", "more", "python", "python3", "node", "ruby", "perl", "php":
+	case "pdftotext", "pdfinfo", "unzip", "zipinfo", "zcat", "gzcat", "gunzip", "gzip", "tar", "strings", "cat", "head", "tail", "less", "more", "dd", "base64", "xxd", "od", "hexdump", "awk", "sed", "jq", "python", "python3", "node", "ruby", "perl", "php":
 		return true
 	}
 	return false
@@ -560,23 +560,26 @@ func evalShellWord(w *syntax.Word) string {
 					b.WriteString("$" + x.Param.Value)
 				}
 			case *syntax.CmdSubst:
-				for _, stmt := range x.Stmts {
-					if call, ok := stmt.Cmd.(*syntax.CallExpr); ok && len(call.Args) >= 2 {
-						c0 := strings.ToLower(filepath.Base(evalShellWord(call.Args[0])))
-						if c0 == "echo" || c0 == "printf" {
-							startIdx := 1
-							if c0 == "printf" && len(call.Args) >= 3 && strings.Contains(evalShellWord(call.Args[1]), "%") {
-								startIdx = 2
-							}
-							for _, a := range call.Args[startIdx:] {
-								wStr := evalShellWord(a)
-								if !strings.HasPrefix(wStr, "-") {
-									b.WriteString(wStr)
-								}
+				syntax.Walk(x, func(sub syntax.Node) bool {
+					call, ok := sub.(*syntax.CallExpr)
+					if !ok || len(call.Args) < 2 {
+						return true
+					}
+					c0 := strings.ToLower(filepath.Base(evalShellWord(call.Args[0])))
+					if c0 == "echo" || c0 == "printf" {
+						startIdx := 1
+						if c0 == "printf" && len(call.Args) >= 3 && strings.Contains(evalShellWord(call.Args[1]), "%") {
+							startIdx = 2
+						}
+						for _, a := range call.Args[startIdx:] {
+							wStr := evalShellWord(a)
+							if !strings.HasPrefix(wStr, "-") {
+								b.WriteString(wStr)
 							}
 						}
 					}
-				}
+					return true
+				})
 			}
 		}
 	}
@@ -636,7 +639,11 @@ func isMessageOnlyFlag(cmdBase, prevFlag string) bool {
 // unquoted file arguments, brace expansions, command substitutions, redirects, and inline scripts
 // are checked accurately without false positives on heredoc bodies, commit messages, or URLs.
 func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
-	if strings.TrimSpace(cmdLine) == "" {
+	e.inspectShellCommandDepth(cwd, cmdLine, 0, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+}
+
+func (e *Engine) inspectShellCommandDepth(cwd, cmdLine string, depth int, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
+	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
 		return
 	}
 
@@ -761,6 +768,41 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, in
 				}
 			}
 
+		case *syntax.BinaryCmd:
+			// Catch `echo .env | xargs cat` / `printf ... | parallel ...` indirection.
+			if n.Op == syntax.Pipe || n.Op == syntax.PipeAll {
+				rhsHasXargs := false
+				syntax.Walk(n.Y, func(sub syntax.Node) bool {
+					if ce, ok := sub.(*syntax.CallExpr); ok && len(ce.Args) > 0 {
+						c0 := strings.ToLower(filepath.Base(evalShellWord(ce.Args[0])))
+						if c0 == "xargs" || c0 == "parallel" {
+							rhsHasXargs = true
+						}
+					}
+					return true
+				})
+				if rhsHasXargs {
+					syntax.Walk(n.X, func(sub syntax.Node) bool {
+						if ce, ok := sub.(*syntax.CallExpr); ok && len(ce.Args) >= 2 {
+							c0 := strings.ToLower(filepath.Base(evalShellWord(ce.Args[0])))
+							if c0 == "echo" || c0 == "printf" {
+								startIdx := 1
+								if c0 == "printf" && len(ce.Args) >= 3 && strings.Contains(evalShellWord(ce.Args[1]), "%") {
+									startIdx = 2
+								}
+								for _, a := range ce.Args[startIdx:] {
+									wStr := evalShellWord(a)
+									if !strings.HasPrefix(wStr, "-") {
+										checkFileArg(wStr, true)
+									}
+								}
+							}
+						}
+						return true
+					})
+				}
+			}
+
 		case *syntax.CallExpr:
 			if len(n.Args) == 0 {
 				return true
@@ -773,14 +815,40 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, in
 			for idx < len(words) {
 				b := strings.ToLower(filepath.Base(words[idx]))
 				switch b {
-				case "command", "builtin", "exec", "nohup", "time", "sudo":
+				case "command", "builtin", "exec", "nohup", "time":
 					idx++
 					for idx < len(words) && strings.HasPrefix(words[idx], "-") {
 						idx++
 					}
 					continue
+				case "sudo":
+					idx++
+					for idx < len(words) && strings.HasPrefix(words[idx], "-") {
+						flag := words[idx]
+						idx++
+						switch flag {
+						case "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U":
+							if idx < len(words) {
+								idx++
+							}
+						}
+					}
+					continue
 				case "timeout":
-					idx += 2
+					idx++
+					for idx < len(words) && strings.HasPrefix(words[idx], "-") {
+						flag := words[idx]
+						idx++
+						if flag == "-s" || flag == "--signal" || flag == "-k" || flag == "--kill-after" {
+							if idx < len(words) {
+								idx++
+							}
+						}
+					}
+					// Skip duration argument
+					if idx < len(words) {
+						idx++
+					}
 					continue
 				}
 				break
@@ -791,6 +859,19 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, in
 
 			cmdBase := strings.ToLower(filepath.Base(words[idx]))
 			args := words[idx+1:]
+
+			// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
+			if cmdBase == "eval" && len(args) > 0 {
+				e.inspectShellCommandDepth(cwd, strings.Join(args, " "), depth+1, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+				return true
+			}
+			if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
+				for i := 0; i < len(args); i++ {
+					if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
+						e.inspectShellCommandDepth(cwd, args[i+1], depth+1, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+					}
+				}
+			}
 
 			if cmdBase == "env" {
 				subIdx := 0

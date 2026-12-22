@@ -3,6 +3,7 @@ package egress
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -13,7 +14,32 @@ import (
 )
 
 // reUpperSnakeIdent matches ALL_CAPS_SNAKE_CASE constant/variable references like VALKEY_PASS or DB_PASSWORD.
-var reUpperSnakeIdent = regexp.MustCompile(`^[A-Z][A-Z0-9]*_[A-Z0-9_]+$`)
+var (
+	reUpperSnakeIdent = regexp.MustCompile(`^[A-Z][A-Z0-9]*_[A-Z0-9_]+$`)
+	reGoSumHash       = regexp.MustCompile(`^h1:[A-Za-z0-9+/]{40,46}=$`)
+	reLockIntegrity   = regexp.MustCompile(`^(?:sha(?:1|256|384|512)-[A-Za-z0-9+/=]{20,}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|h1:[A-Za-z0-9+/]{40,46}=)$`)
+)
+
+var lockfileBasenames = map[string]bool{
+	"go.sum":            true,
+	"cargo.lock":        true,
+	"package-lock.json": true,
+	"pnpm-lock.yaml":    true,
+	"yarn.lock":         true,
+	"uv.lock":           true,
+	"poetry.lock":       true,
+	"gemfile.lock":      true,
+	"composer.lock":     true,
+	"flake.lock":        true,
+}
+
+func isLockfileLocation(location string) bool {
+	if location == "" {
+		return false
+	}
+	base := strings.ToLower(filepath.Base(location))
+	return lockfileBasenames[base]
+}
 
 // betterleaksEngine wraps Betterleaks v2.0.3 in strict detection-only mode.
 // No validator or analyzer is ever instantiated, so zero network calls can occur
@@ -102,7 +128,7 @@ func isUnquotedConstantRef(val, full string) bool {
 	return true
 }
 
-func isObviousPlaceholder(f blreport.Finding) bool {
+func isObviousPlaceholder(f blreport.Finding, location string) bool {
 	val := strings.TrimSpace(f.Match.Value)
 	if val == "" {
 		return false
@@ -111,6 +137,14 @@ func isObviousPlaceholder(f blreport.Finding) bool {
 
 	switch f.RuleID {
 	case "generic-api-key", "generic-password":
+		if reGoSumHash.MatchString(val) || reGoSumHash.MatchString(strings.TrimSpace(f.Match.Full)) {
+			return true
+		}
+		if f.RuleID == "generic-api-key" && isLockfileLocation(location) {
+			if strings.EqualFold(filepath.Base(location), "go.sum") || reLockIntegrity.MatchString(val) {
+				return true
+			}
+		}
 		if strings.HasPrefix(lowVal, "${") || strings.HasPrefix(lowVal, "<") || strings.HasPrefix(lowVal, "$") {
 			return true
 		}
@@ -123,10 +157,18 @@ func isObviousPlaceholder(f blreport.Finding) bool {
 			}
 		}
 	case "generic-credential-uri":
-		// Extract the password component from Match.Value (or Full URI) before deciding placeholder status.
-		if u, err := url.Parse(val); err == nil && u.User != nil {
-			if pw, ok := u.User.Password(); ok && isPlaceholderPassword(pw) {
-				return true
+		// Extract user/password/host from Match.Value or Match.Full before deciding placeholder status.
+		for _, candidate := range []string{val, strings.TrimSpace(f.Match.Full)} {
+			if candidate == "" {
+				continue
+			}
+			if u, err := url.Parse(candidate); err == nil && u.User != nil {
+				user := u.User.Username()
+				if pw, ok := u.User.Password(); ok {
+					if isPlaceholderPassword(pw) || isLoopbackSameUserPass(u.Hostname(), user, pw) {
+						return true
+					}
+				}
 			}
 		}
 		if isPlaceholderPassword(val) {
@@ -159,7 +201,7 @@ func scanBetterleaks(text, location, commit string, profile Profile) ([]Finding,
 		if rf.RuleID == "private-key" {
 			continue
 		}
-		if isObviousPlaceholder(rf) {
+		if isObviousPlaceholder(rf, location) {
 			continue
 		}
 		fp := rf.Match.Fingerprint

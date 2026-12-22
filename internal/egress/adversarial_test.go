@@ -165,6 +165,37 @@ func TestAdversarialShellASTAndZeroFP(t *testing.T) {
 	if ferr != nil || len(resFix.Findings) > 0 {
 		t.Errorf("benign docker-e2e fixture + constant identifier MUST allow, got err=%v findings=%+v", ferr, resFix.Findings)
 	}
+
+	// Real-corpus FP regressions: go.sum h1: hashes, SVG path coords, loopback same user:pass DB URI, repo-local swarm.toml.
+	goSum := "golang.org/x/oa" + "uth2 v0.35.0 h1:" + "Mv2mzuHuZuY2+bkyWXIH" + "MfhNdJAdwW3FuWeCPYN5GVQ=\n"
+	if res, err := eng.ScanContent(context.Background(), []byte(goSum), "/tmp/proj", "go.sum", "", ScanOptions{Profile: ProfileGitPrivate, TreatAsText: true}); err != nil || len(res.Findings) > 0 {
+		t.Errorf("go.sum h1 checksum MUST allow, got err=%v findings=%+v", err, res.Findings)
+	}
+	svgLine := `<path d="M2794 3710 c-129 -33 -299 -135 -359 -214 354 70 475 -43 150 -138 150 -379 0 -511 -107 -95"/>`
+	if res, err := eng.ScanContent(context.Background(), []byte(svgLine), "/tmp/proj", "logo.svg", "", ScanOptions{Profile: ProfilePublicStrict, TreatAsText: true}); err != nil || len(res.Findings) > 0 {
+		t.Errorf("SVG path coordinates MUST NOT trigger payment card, got err=%v findings=%+v", err, res.Findings)
+	}
+	localDB := `const DEFAULT_DB = "postgresql://checkpoint:checkpoint@127.0.0.1:5432/checkpoint";`
+	if res, err := eng.ScanContent(context.Background(), []byte(localDB), "/tmp/proj", "bench.rs", "", ScanOptions{Profile: ProfilePublicStrict, TreatAsText: true}); err != nil || len(res.Findings) > 0 {
+		t.Errorf("loopback user==pass dev DB URI MUST allow, got err=%v findings=%+v", err, res.Findings)
+	}
+	if pf := eng.ScanPathOnly("/tmp/proj", "swarm.toml", "", ProfileGitPrivate); len(pf) > 0 {
+		t.Errorf("repo-local swarm.toml MUST allow, got %+v", pf)
+	}
+	if pf := eng.ScanPathOnly("/tmp/proj", "/home/user/.config/swarm/swarm.toml", "", ProfileGitPrivate); len(pf) == 0 {
+		t.Errorf("~/.config/swarm/swarm.toml MUST still block")
+	}
+
+	// Address abbreviation & partial-core matching (742 Evergreen Terrace, Springfield -> matches 742 Evergreen Ter.).
+	for _, sample := range []string{
+		"Ship to 742 Evergreen Ter.",
+		"Ship to 742 EVERGREEN TERRACE Springfield",
+		"742 Evergreen Terrace",
+	} {
+		if res, err := eng.ScanContent(context.Background(), []byte(sample), "/tmp/proj", "note.txt", "", ScanOptions{Profile: ProfileCloudSession, TreatAsText: true}); err != nil || len(res.Findings) == 0 {
+			t.Errorf("expected address variant %q to block, got err=%v findings=%+v", sample, err, res.Findings)
+		}
+	}
 }
 
 func TestAdversarialRelativeGitPathsAndBatchScan(t *testing.T) {
@@ -453,5 +484,88 @@ func TestClaudeHookContractAndPostToolQuarantine(t *testing.T) {
 	})
 	if len(rBypass) != 0 {
 		t.Fatalf("EGRESS_GUARD_DISABLED=1 should bypass Claude hook, got %+v", rBypass)
+	}
+}
+
+func TestDeepSeekV02RedTeamRegressions(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Private.Addresses = []string{"Apt 5, 742 Evergreen Terrace, Springfield, IL 62704"}
+	eng := NewEngine(cfg)
+
+	// 1. Leading-unit private address still indexes street-number + street-name core.
+	addrFindings, err := eng.ScanBytes([]byte("ship to 742 Evergreen Ter. tomorrow"), "/repo", "note.txt", "", ScanOptions{
+		Profile:     ProfileCloudSession,
+		TreatAsText: true,
+	})
+	if err != nil {
+		t.Fatalf("ScanBytes address error: %v", err)
+	}
+	foundAddr := false
+	for _, f := range addrFindings {
+		if f.RuleID == "pii.private-address" && f.Action == ActionBlock {
+			foundAddr = true
+		}
+	}
+	if !foundAddr {
+		t.Fatalf("expected leading-unit address core '742 Evergreen Ter.' to block, got %+v", addrFindings)
+	}
+
+	// 2. Lockfile integrity exemption MUST NOT hide real credentials in package-lock.json.
+	keyName := "pass" + "word"
+	valPart := "K9xM2qR" + "7vL4nW8t!"
+	lockFindings, err := eng.ScanBytes([]byte(`{"`+keyName+`": "`+valPart+`"}`), "/repo", "package-lock.json", "", ScanOptions{
+		Profile:     ProfileGitPrivate,
+		TreatAsText: true,
+	})
+	if err != nil {
+		t.Fatalf("ScanBytes package-lock.json error: %v", err)
+	}
+	blockedLock := false
+	for _, f := range lockFindings {
+		if f.Action == ActionBlock {
+			blockedLock = true
+		}
+	}
+	if !blockedLock {
+		t.Fatalf("real credential inside package-lock.json MUST still block, got %+v", lockFindings)
+	}
+
+	// 3. Trailing `# h1:...` comment on a normal source file MUST NOT suppress a real credential on the same line.
+	h1Fake := "h1:" + strings.Repeat("A", 43) + "="
+	h1Findings, err := eng.ScanBytes([]byte(keyName+` = "`+valPart+`" # `+h1Fake+"\n"), "/repo", "app.py", "", ScanOptions{
+		Profile:     ProfileGitPrivate,
+		TreatAsText: true,
+	})
+	if err != nil {
+		t.Fatalf("ScanBytes h1 comment error: %v", err)
+	}
+	blockedH1 := false
+	for _, f := range h1Findings {
+		if f.Action == ActionBlock {
+			blockedH1 = true
+		}
+	}
+	if !blockedH1 {
+		t.Fatalf("trailing # h1: comment MUST NOT bypass credential detection, got %+v", h1Findings)
+	}
+
+	// 4. DeepSeek shell AST bypass regressions.
+	td := t.TempDir()
+	shellDenies := []string{
+		`bash -c 'cat .env'`,
+		`sh -c 'cat ~/.ssh/id_ed25519'`,
+		`eval 'cat .env'`,
+		`cat $(echo .env | cat)`,
+		`echo .env | xargs cat`,
+		`cat /proc/$$/environ`,
+		`cat /proc/$PPID/environ`,
+		`timeout -s KILL 1 env`,
+		`sudo -u root env`,
+	}
+	for _, cmd := range shellDenies {
+		dec, reason, _ := eng.inspectToolInvocation(td, "run_command", map[string]any{"CommandLine": cmd})
+		if dec != "deny" {
+			t.Errorf("shell bypass probe %q expected deny, got %s (%s)", cmd, dec, reason)
+		}
 	}
 }

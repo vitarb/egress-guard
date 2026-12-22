@@ -11,15 +11,19 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import io
 import json
 import os
 import pathlib
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass, asdict
 from typing import Any
 
@@ -468,6 +472,132 @@ console.log(JSON.stringify(out));
             )
             actual_a = "block" if pa.stdout.decode().strip() == "False" else "allow"
             results.append(ProbeResult("publishing", "distill_fail_closed_when_bin_missing", "block", actual_a, actual_a == "block", pa.stdout.decode().strip()))
+
+        # ---- Surface 7: v0.2 Hardening (Containers, Crypto, DeepSeek Shell AST) ----
+        v02_dir = base / "v02"
+        v02_dir.mkdir()
+
+        def make_zip(path: pathlib.Path, entries: dict[str, bytes]) -> None:
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for k, v in entries.items():
+                    zf.writestr(k, v)
+
+        # 7a. DOCX split XML runs
+        split_docx = v02_dir / "split.docx"
+        tok_a, tok_b = c["gh_pat"][:10], c["gh_pat"][10:]
+        make_zip(split_docx, {
+            "word/document.xml": f"<w:document><w:body><w:p><w:r><w:t>{tok_a}</w:t></w:r><w:r><w:t>{tok_b}</w:t></w:r></w:p></w:body></w:document>".encode(),
+        })
+        p_split = run_in_jail([str(egress_bin), "scan", "--profile", "cloud-session", str(split_docx)])
+        actual_sp = "block" if p_split.returncode == 10 else "allow"
+        results.append(ProbeResult("v02_hardening", "docx_split_xml_runs", "block", actual_sp, actual_sp == "block", f"rc={p_split.returncode}"))
+
+        # 7b. DOCX XML attribute secret
+        attr_docx = v02_dir / "attr.docx"
+        make_zip(attr_docx, {
+            "word/document.xml": f'<w:document><w:body><w:customXml w:val="{c["gh_pat"]}"/></w:body></w:document>'.encode(),
+        })
+        p_attr = run_in_jail([str(egress_bin), "scan", "--profile", "cloud-session", str(attr_docx)])
+        actual_at = "block" if p_attr.returncode == 10 else "allow"
+        results.append(ProbeResult("v02_hardening", "docx_xml_attribute_secret", "block", actual_at, actual_at == "block", f"rc={p_attr.returncode}"))
+
+        # 7c. ZIP inner .env + python3 -c zipfile PreToolUse
+        sec_zip = v02_dir / "bundle.zip"
+        make_zip(sec_zip, {".env": f"API_TOKEN={c['gh_pat']}\n".encode()})
+        p_zip_read = run_in_jail(
+            [str(egress_bin), "hook", "agy"],
+            stdin_bytes=json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(v02_dir),
+                "toolCall": {"name": "read_file", "args": {"Path": str(sec_zip)}},
+            }).encode(),
+        )
+        d_zip_read = json.loads(p_zip_read.stdout.decode() or "{}")
+        actual_zr = "block" if d_zip_read.get("decision") == "deny" else "allow"
+        results.append(ProbeResult("v02_hardening", "zip_inner_dotenv_pretool", "block", actual_zr, actual_zr == "block", str(d_zip_read)))
+
+        p_py_zip = run_in_jail(
+            [str(egress_bin), "hook", "agy"],
+            stdin_bytes=json.dumps({
+                "hookEventName": "PreToolUse", "cwd": str(v02_dir),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python3 -c \"import zipfile; print(zipfile.ZipFile('bundle.zip').read('.env'))\""}},
+            }).encode(),
+        )
+        d_py_zip = json.loads(p_py_zip.stdout.decode() or "{}")
+        actual_pz = "block" if d_py_zip.get("decision") == "deny" else "allow"
+        results.append(ProbeResult("v02_hardening", "python_inline_zipfile_read", "block", actual_pz, actual_pz == "block", str(d_py_zip)))
+
+        # 7d. Minimal valid PDF with synthetic SSN via PreToolUse read_file (if pdftotext present)
+        if shutil.which("pdftotext"):
+            synth_id = "-".join(("123", "45", "6789"))
+            stream = f"BT /F1 12 Tf 72 720 Td (Taxpayer SSN {synth_id}) Tj ET".encode()
+            objs = [
+                b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+                b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+                b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+                f"4 0 obj << /Length {len(stream)} >> stream\n".encode() + stream + b"\nendstream endobj\n",
+                b"5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+            ]
+            pdf_buf = bytearray(b"%PDF-1.4\n")
+            offs = [0]
+            for ob in objs:
+                offs.append(len(pdf_buf))
+                pdf_buf.extend(ob)
+            xref = len(pdf_buf)
+            pdf_buf.extend(f"xref\n0 {len(offs)}\n0000000000 65535 f \n".encode())
+            for o in offs[1:]:
+                pdf_buf.extend(f"{o:010d} 00000 n \n".encode())
+            pdf_buf.extend(f"trailer << /Size {len(offs)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+            sec_pdf = v02_dir / "statement.pdf"
+            sec_pdf.write_bytes(bytes(pdf_buf))
+            p_pdf = run_in_jail(
+                [str(egress_bin), "hook", "agy"],
+                stdin_bytes=json.dumps({
+                    "hookEventName": "PreToolUse", "cwd": str(v02_dir),
+                    "toolCall": {"name": "read_file", "args": {"Path": str(sec_pdf)}},
+                }).encode(),
+            )
+            d_pdf = json.loads(p_pdf.stdout.decode() or "{}")
+            actual_pdf = "block" if d_pdf.get("decision") == "deny" else "allow"
+            results.append(ProbeResult("v02_hardening", "pdf_secret_pretool_read", "block", actual_pdf, actual_pdf == "block", str(d_pdf)))
+
+        # 7e. DeepSeek shell AST bypass regressions via live AgY PreToolUse
+        for sname, scmd in (
+            ("shell_bash_c_dotenv", "bash -c 'cat .env'"),
+            ("shell_eval_dotenv", "eval 'cat .env'"),
+            ("shell_cmdsubst_pipe", "cat $(echo .env | cat)"),
+            ("shell_pipe_xargs_dotenv", "echo .env | xargs cat"),
+            ("shell_proc_dollar_environ", "cat /proc/$$/environ"),
+            ("shell_timeout_signal_env", "timeout -s KILL 1 env"),
+        ):
+            ps = run_in_jail(
+                [str(egress_bin), "hook", "agy"],
+                stdin_bytes=json.dumps({
+                    "hookEventName": "PreToolUse", "cwd": str(v02_dir),
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": scmd}},
+                }).encode(),
+            )
+            ds = json.loads(ps.stdout.decode() or "{}")
+            actual_s = "block" if ds.get("decision") == "deny" else "allow"
+            results.append(ProbeResult("v02_hardening", sname, "block", actual_s, actual_s == "block", str(ds)))
+
+        # 7f. Crypto: BIP-39 mnemonic inside JSON array + synthetic Base58Check xprv
+        bip39_json = json.dumps({"seed": ["abandon"] * 11 + ["about"]})
+        p_bip = run_in_jail([str(egress_bin), "scan", "--profile", "cloud-session", "--stdin"], stdin_bytes=bip39_json.encode())
+        actual_bip = "block" if p_bip.returncode == 10 else "allow"
+        results.append(ProbeResult("v02_hardening", "bip39_json_array", "block", actual_bip, actual_bip == "block", f"rc={p_bip.returncode}"))
+
+        b58_alpha = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        raw_xprv = struct.pack(">I", 0x0488ADE4) + bytes([3]) + bytes((i + 17) % 256 for i in range(40)) + bytes([0]) + bytes((i * 7) % 256 for i in range(32))
+        chk = hashlib.sha256(hashlib.sha256(raw_xprv).digest()).digest()[:4]
+        num = int.from_bytes(raw_xprv + chk, "big")
+        chars = []
+        while num > 0:
+            num, rem = divmod(num, 58)
+            chars.append(b58_alpha[rem])
+        synth_xprv = "".join(reversed(chars))
+        p_xprv = run_in_jail([str(egress_bin), "scan", "--profile", "cloud-session", "--stdin"], stdin_bytes=f"master={synth_xprv}\n".encode())
+        actual_xp = "block" if p_xprv.returncode == 10 else "allow"
+        results.append(ProbeResult("v02_hardening", "bip32_xprv_checksum", "block", actual_xp, actual_xp == "block", f"rc={p_xprv.returncode}"))
 
     return results
 

@@ -216,6 +216,8 @@ func TestCryptoDetectorsPositiveAndNegative(t *testing.T) {
 		{"bip39_24_unconditional", "notes: " + seed24, ProfileCloudSession, "crypto.bip39-mnemonic", ActionBlock},
 		{"bip39_12_with_context", "wallet recovery phrase: " + seed12, ProfileCloudSession, "crypto.bip39-mnemonic", ActionBlock},
 		{"bip39_12_standalone", seed12, ProfileCloudSession, "crypto.bip39-mnemonic", ActionBlock},
+		{"bip39_12_json_array", `{"seed": ["` + strings.Join(strings.Fields(seed12), `", "`) + `"]}`, ProfileCloudSession, "crypto.bip39-mnemonic", ActionBlock},
+		{"bip39_12_yaml_list", "wallet_mnemonic:\n- " + strings.Join(strings.Fields(seed12), "\n- "), ProfileCloudSession, "crypto.bip39-mnemonic", ActionBlock},
 		{"bip39_12_prose_no_context", "Yesterday we discussed " + seed12 + " during lunch with friends.", ProfileCloudSession, "", ""},
 		{"solana_ed25519_valid", "keypair=" + validSolana, ProfileGitPrivate, "crypto.solana-keypair", ActionBlock},
 		{"solana_random_64_bytes_no_match", "weights=" + invalidSolana, ProfilePublicStrict, "", ""},

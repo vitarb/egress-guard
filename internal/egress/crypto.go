@@ -377,7 +377,12 @@ func scanBIP39(text string, add func(ruleID, category, desc string, action Actio
 			i++
 			continue
 		}
-		if c == ' ' || c == '\t' || c == '\r' || c == ',' {
+		if c == ' ' || c == '\t' || c == '\r' || c == ',' || c == ';' || c == '"' || c == '\'' || c == '[' || c == ']' {
+			i++
+			continue
+		}
+		// Allow YAML list markers ("- word") between mnemonic lines without resetting the run.
+		if c == '-' && (i+1 < n && (text[i+1] == ' ' || text[i+1] == '\t')) {
 			i++
 			continue
 		}

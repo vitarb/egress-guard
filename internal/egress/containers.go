@@ -348,7 +348,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 			continue
 		}
 
-		if isOffice && strings.HasSuffix(strings.ToLower(member), ".xml") {
+		if isOffice && (strings.HasSuffix(strings.ToLower(member), ".xml") || strings.HasSuffix(strings.ToLower(member), ".rels")) {
 			extracted := extractOfficeXMLText(entryBytes)
 			if strings.TrimSpace(extracted) != "" {
 				childOpts := opts
@@ -359,6 +359,14 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 				}
 				res.Merge(child)
 			}
+			// Also scan raw XML bytes so secrets hidden in XML attributes/hyperlinks (e.g. w:val, Target) are caught.
+			rawOpts := opts
+			rawOpts.TreatAsText = true
+			rawChild, cerr := e.scanContentWithBudget(ctx, entryBytes, repoRoot, memberLoc, commit, rawOpts, budget, depth+1)
+			if cerr != nil {
+				return res, cerr
+			}
+			res.Merge(rawChild)
 			continue
 		}
 
