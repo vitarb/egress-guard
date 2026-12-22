@@ -275,15 +275,21 @@ func (e *Engine) RunGitPreCommit(ctx context.Context) (*ScanResult, error) {
 				targetPath := strings.TrimSpace(string(data))
 				res.Findings = append(res.Findings, e.ScanPathOnly(root, targetPath, "", ProfileGitPrivate)...)
 			}
-			findings, serr := e.ScanBytes(data, root, ent.Path, "", ScanOptions{
+			cres, serr := e.ScanContent(ctx, data, root, ent.Path, "", ScanOptions{
 				Profile:  ProfileGitPrivate,
 				RepoRoot: root,
 			})
 			if serr != nil {
 				return serr
 			}
-			for _, f := range findings {
-				if f.Category == "sensitive-file" {
+			if cres.Incomplete {
+				res.Incomplete = true
+			}
+			res.Warnings = append(res.Warnings, cres.Warnings...)
+			for _, f := range cres.Findings {
+				// Skip duplicate outer-path sensitive-file finding already checked above,
+				// while preserving inner archive member findings (e.g. archive.zip::.env).
+				if f.Category == "sensitive-file" && f.Location == ent.Path {
 					continue
 				}
 				res.Findings = append(res.Findings, f)
@@ -758,26 +764,38 @@ func (e *Engine) RunGitPrePush(ctx context.Context, remoteName, remoteURL string
 		res.Scanned++
 		hadFinding := false
 		hadSuppressed := false
+		hadIncomplete := false
+		hadPDF := false
 		for p := range blobPaths[oid] {
-			findings, suppressed, serr := e.ScanBytesDetailed(data, root, p, "", ScanOptions{
+			cres, serr := e.ScanContent(ctx, data, root, p, "", ScanOptions{
 				Profile:  profile,
 				RepoRoot: root,
 			})
 			if serr != nil {
 				return serr
 			}
-			if suppressed {
+			if cres.Suppressed {
 				hadSuppressed = true
 			}
-			for _, f := range findings {
-				if f.Category == "sensitive-file" {
+			if cres.Incomplete {
+				hadIncomplete = true
+				res.Incomplete = true
+			}
+			if cres.ContainsPDF {
+				hadPDF = true
+			}
+			res.Warnings = append(res.Warnings, cres.Warnings...)
+			for _, f := range cres.Findings {
+				// Preserve inner archive member sensitive-file findings (archive::member); skip only outer duplicate.
+				if f.Category == "sensitive-file" && f.Location == p {
 					continue
 				}
 				hadFinding = true
 				res.Findings = append(res.Findings, f)
 			}
 		}
-		if !hadFinding && !hadSuppressed {
+		// Cache only complete, clean, non-suppressed, non-PDF blobs.
+		if !hadFinding && !hadSuppressed && !hadIncomplete && !hadPDF {
 			cacheKey := oid + "|" + e.Cfg.PolicyHash + "|" + string(profile)
 			blobCache.Clean[cacheKey] = time.Now().Unix()
 			cacheDirty = true

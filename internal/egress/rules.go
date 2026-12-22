@@ -10,6 +10,7 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 
 	"golang.org/x/text/unicode/norm"
 )
@@ -83,15 +84,21 @@ var (
 		"id_ecdsa":                             true,
 		"id_dsa":                               true,
 		"kubeconfig":                           true,
+		"wallet.dat":                           true,
+		"mnemonic.txt":                         true,
+		"recovery-phrase.txt":                  true,
+		"recovery_phrase.txt":                  true,
 	}
 	sensitiveExtensions = map[string]bool{
-		".pem":  true,
-		".key":  true,
-		".p12":  true,
-		".pfx":  true,
-		".kdbx": true,
-		".jks":  true,
-		".ppk":  true,
+		".pem":      true,
+		".key":      true,
+		".p12":      true,
+		".pfx":      true,
+		".kdbx":     true,
+		".kdb":      true,
+		".jks":      true,
+		".ppk":      true,
+		".keystore": true,
 	}
 	envTemplateSuffixes = []string{
 		".example", ".sample", ".template", ".dist", ".schema",
@@ -162,6 +169,13 @@ func IsSensitiveFilePath(path string, extraGlobs []string) (bool, string, string
 	if strings.Contains(normPath, "/.config/swarm/") && base == "swarm.toml" {
 		return true, "file.swarm-config", "Protected Swarm configuration (swarm.toml)"
 	}
+	if (strings.Contains(normPath, "/.bitcoin/wallets/") || (strings.Contains(normPath, "/.bitcoin/") && base == "wallet.dat")) ||
+		strings.Contains(normPath, "/.electrum/wallets/") ||
+		strings.Contains(normPath, "/.ethereum/keystore/") ||
+		(strings.Contains(normPath, "/.config/solana/") && base == "id.json") ||
+		(strings.Contains(normPath, "/.solana/") && base == "id.json") {
+		return true, "file.crypto-wallet", "Protected cryptocurrency wallet or keystore file"
+	}
 
 	if sensitiveBasenameExact[base] {
 		// Avoid flagging generic docs/code named "credentials" outside config dirs.
@@ -194,8 +208,25 @@ func IsSensitiveFilePath(path string, extraGlobs []string) (bool, string, string
 	return false, "", ""
 }
 
+// SensitiveGlobProbes derives canonical sample basenames for shell wildcard matching
+// while excluding generic extensions (like *.txt) so ordinary `cat docs/*.txt` commands never false-positive.
+func SensitiveGlobProbes() []string {
+	probes := make([]string, 0, len(sensitiveBasenameExact)+len(sensitiveExtensions)+2)
+	for base := range sensitiveBasenameExact {
+		if strings.HasSuffix(base, ".txt") {
+			continue
+		}
+		probes = append(probes, base)
+	}
+	probes = append(probes, ".env.local", ".env.production")
+	for ext := range sensitiveExtensions {
+		probes = append(probes, "secret"+ext)
+	}
+	return probes
+}
+
 // isKnownBinaryMagic returns true for genuine binary media/weight/executable formats
-// where scanning random bytes is futile (not NUL-prefixed text smuggling!).
+// where scanning random bytes is futile (not NUL-prefixed text smuggling or supported containers!).
 func isKnownBinaryMagic(data []byte) bool {
 	if len(data) < 4 {
 		return false
@@ -217,8 +248,6 @@ func isKnownBinaryMagic(data []byte) bool {
 		return true // Parquet
 	case bytes.HasPrefix(data, []byte{0x28, 0xb5, 0x2f, 0xfd}):
 		return true // zstd
-	case bytes.HasPrefix(data, []byte{0x1f, 0x8b, 0x08}):
-		return true // gzip
 	case bytes.HasPrefix(data, []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}):
 		return true // xz
 	case bytes.HasPrefix(data, []byte{'7', 'z', 0xbc, 0xaf, 0x27, 0x1c}):
@@ -348,6 +377,22 @@ func IsBinaryContent(data []byte) bool {
 		n = 8192
 	}
 	return bytes.IndexByte(data[:n], 0) >= 0
+}
+
+func isPureASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeUnicodeText(s string) string {
+	if isPureASCII(s) {
+		return s
+	}
+	return stripZeroWidth(norm.NFKC.String(s))
 }
 
 func stripZeroWidth(s string) string {
@@ -515,7 +560,7 @@ func isPlaceholderPassword(pw string) bool {
 }
 
 func normalizePhrase(s string) string {
-	s = stripZeroWidth(norm.NFKC.String(s))
+	s = normalizeUnicodeText(s)
 	var b strings.Builder
 	prevSpace := true
 	for _, r := range strings.ToLower(s) {
@@ -566,11 +611,12 @@ func isTailscaleIPv6(ip net.IP) bool {
 	return false
 }
 
-func isWordBoundaryChar(b byte) bool {
-	return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_')
+func isUnicodeWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) || r == '_'
 }
 
-// findWordMatch returns the byte offset of a case-insensitive boundary-safe match, or -1.
+// findWordMatch returns the byte offset of a Unicode-boundary-safe match, or -1.
+// Both haystackLower and needleLower should be NFKC + zero-width normalized and lowercased.
 func findWordMatch(haystackLower, needleLower string) int {
 	if needleLower == "" {
 		return -1
@@ -583,12 +629,24 @@ func findWordMatch(haystackLower, needleLower string) int {
 		}
 		pos := start + idx
 		end := pos + len(needleLower)
-		leftOK := pos == 0 || isWordBoundaryChar(haystackLower[pos-1])
-		rightOK := end == len(haystackLower) || isWordBoundaryChar(haystackLower[end])
+		leftOK := true
+		if pos > 0 {
+			r, _ := utf8.DecodeLastRuneInString(haystackLower[:pos])
+			leftOK = !isUnicodeWordRune(r)
+		}
+		rightOK := true
+		if end < len(haystackLower) {
+			r, _ := utf8.DecodeRuneInString(haystackLower[end:])
+			rightOK = !isUnicodeWordRune(r)
+		}
 		if leftOK && rightOK {
 			return pos
 		}
-		start = pos + 1
+		_, step := utf8.DecodeRuneInString(haystackLower[pos:])
+		if step <= 0 {
+			step = 1
+		}
+		start = pos + step
 	}
 }
 
@@ -694,8 +752,11 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 		add("pii.iban", "pii", "ISO-13616 validated IBAN", ActionBlock, m[2], strings.ReplaceAll(raw, " ", ""))
 	}
 
+	// 5b. Self-custody cryptocurrency keys, seed phrases, and addresses.
+	scanCryptoRules(cfg, text, profile, add)
+
 	// 6. Operator private canaries from pii-private.toml (mode 0600), resilient to zero-width chars & NFKC.
-	cleanText := stripZeroWidth(norm.NFKC.String(text))
+	cleanText := normalizeUnicodeText(text)
 	lowerText := strings.ToLower(cleanText)
 
 	for _, em := range cfg.Private.Emails {
@@ -776,6 +837,54 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 					return findWordMatch(strings.ToLower(stripZeroWidth(norm.NFKC.String(line))), nn) >= 0
 				})
 				addAtLine("pii.private-name", "pii", "Configured personal name (advisory)", act, ln, nn)
+			}
+		}
+	}
+
+	// 6b. Whole-word banned words/phrases (single-pass line normalization, Unicode boundary-safe).
+	privBanned := cfg.PrivateBannedWords
+	if len(privBanned) == 0 && len(cfg.Private.BannedWords) > 0 {
+		privBanned = normalizeBannedList(cfg.Private.BannedWords)
+	}
+	var polBanned []string
+	if profile == ProfileCloudSession || profile == ProfilePublicStrict {
+		polBanned = cfg.PolicyBannedWords
+		if len(polBanned) == 0 && len(cfg.Policy.BannedWords) > 0 {
+			polBanned = normalizeBannedList(cfg.Policy.BannedWords)
+		}
+	}
+	if len(privBanned) > 0 || len(polBanned) > 0 {
+		matchedPriv := make([]bool, len(privBanned))
+		matchedPol := make([]bool, len(polBanned))
+		remaining := len(privBanned) + len(polBanned)
+		lines := strings.Split(text, "\n")
+		for i, ln := range lines {
+			if remaining == 0 {
+				break
+			}
+			if strings.TrimSpace(ln) == "" {
+				continue
+			}
+			normLn := normalizePhrase(ln)
+			for pi, bw := range privBanned {
+				if matchedPriv[pi] {
+					continue
+				}
+				if findWordMatch(normLn, bw) >= 0 {
+					matchedPriv[pi] = true
+					remaining--
+					addAtLine("pii.banned-word", "pii", "Configured private banned word", ActionBlock, i+1, bw)
+				}
+			}
+			for qi, bw := range polBanned {
+				if matchedPol[qi] {
+					continue
+				}
+				if findWordMatch(normLn, bw) >= 0 {
+					matchedPol[qi] = true
+					remaining--
+					addAtLine("policy.banned-word", "policy", "Configured policy banned word", ActionBlock, i+1, bw)
+				}
 			}
 		}
 	}

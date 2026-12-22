@@ -62,33 +62,79 @@ func (e *Engine) ScanPathOnly(repoRoot, relPath, commit string, profile Profile)
 	}}
 }
 
-// ScanBytesDetailed scans a buffer and reports whether any finding was suppressed by IsAllowed
-// (used by Git blob cache to avoid cross-repo allowlist poisoning).
-func (e *Engine) ScanBytesDetailed(data []byte, repoRoot, relPath, commit string, opts ScanOptions) ([]Finding, bool, error) {
-	var all []Finding
-	if relPath != "" {
-		all = append(all, e.ScanPathOnly(repoRoot, relPath, commit, opts.Profile)...)
+// ScanContent scans a buffer (blob, file, container, prompt, tool result) with filename,
+// container extraction, and deterministic rules, returning a composable ContentResult.
+func (e *Engine) ScanContent(ctx context.Context, data []byte, repoRoot, relPath, commit string, opts ScanOptions) (ContentResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
+	budget := &containerBudget{}
+	return e.scanContentWithBudget(ctx, data, repoRoot, relPath, commit, opts, budget, 0)
+}
+
+func (e *Engine) scanContentWithBudget(ctx context.Context, data []byte, repoRoot, relPath, commit string, opts ScanOptions, budget *containerBudget, depth int) (ContentResult, error) {
+	var res ContentResult
+	if depth == 0 && relPath != "" {
+		res.Findings = append(res.Findings, e.ScanPathOnly(repoRoot, relPath, commit, opts.Profile)...)
+	}
+	if !opts.TreatAsText {
+		if kind := detectContainerKind(data); kind != "" {
+			cres, cerr := e.scanContainerBytes(ctx, kind, data, repoRoot, relPath, commit, opts, budget, depth)
+			if cerr != nil {
+				return res, cerr
+			}
+			res.Merge(cres)
+			filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, res.Findings)
+			res.Findings = filtered
+			if suppressed {
+				res.Suppressed = true
+			}
+			return res, nil
+		}
+	}
+	textRes, err := e.scanTextBytes(data, repoRoot, relPath, commit, opts)
+	if err != nil {
+		return res, err
+	}
+	res.Merge(textRes)
+	filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, res.Findings)
+	res.Findings = filtered
+	if suppressed {
+		res.Suppressed = true
+	}
+	return res, nil
+}
+
+func (e *Engine) scanTextBytes(data []byte, repoRoot, relPath, commit string, opts ScanOptions) (ContentResult, error) {
+	var res ContentResult
 	text, ok := PrepareScanText(data, opts.TreatAsText)
 	if !ok {
-		return all, false, nil
+		return res, nil
 	}
-
 	blFindings, err := scanBetterleaks(text, relPath, commit, opts.Profile)
 	if err != nil {
-		return nil, false, err
+		return res, err
 	}
+	all := make([]Finding, 0, len(blFindings)+8)
 	all = append(all, blFindings...)
 	all = append(all, scanHardRules(e.Cfg, text, relPath, commit, opts.Profile, opts.StrictPaths)...)
-
 	filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, all)
-	return filtered, suppressed, nil
+	res.Findings = filtered
+	res.Suppressed = suppressed
+	return res, nil
+}
+
+// ScanBytesDetailed scans a buffer and reports whether any finding was suppressed by IsAllowed.
+// Retained as a compatibility wrapper over ScanContent.
+func (e *Engine) ScanBytesDetailed(data []byte, repoRoot, relPath, commit string, opts ScanOptions) ([]Finding, bool, error) {
+	res, err := e.ScanContent(context.Background(), data, repoRoot, relPath, commit, opts)
+	return res.Findings, res.Suppressed, err
 }
 
 // ScanBytes scans a single buffer (blob, file, prompt, tool result) with filename + deterministic rules.
 func (e *Engine) ScanBytes(data []byte, repoRoot, relPath, commit string, opts ScanOptions) ([]Finding, error) {
-	findings, _, err := e.ScanBytesDetailed(data, repoRoot, relPath, commit, opts)
-	return findings, err
+	res, err := e.ScanContent(context.Background(), data, repoRoot, relPath, commit, opts)
+	return res.Findings, err
 }
 
 func (e *Engine) filterAndDedupe(repoRoot, relPath string, in []Finding) ([]Finding, bool) {
@@ -244,13 +290,17 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 				res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read symlink target %s: %v", rel, derr))
 				return
 			}
-			findings, ferr := e.ScanBytes(data, opts.RepoRoot, rel, "", opts)
+			cres, ferr := e.ScanContent(ctx, data, opts.RepoRoot, rel, "", opts)
 			if ferr != nil {
 				res.Incomplete = true
 				res.Warnings = append(res.Warnings, fmt.Sprintf("scan error on symlink target %s: %v", rel, ferr))
 				return
 			}
-			res.Findings = append(res.Findings, findings...)
+			if cres.Incomplete {
+				res.Incomplete = true
+			}
+			res.Warnings = append(res.Warnings, cres.Warnings...)
+			res.Findings = append(res.Findings, cres.Findings...)
 			return
 		}
 		// Mark very large files (> 16 MiB) explicitly incomplete while still checking filename policy.
@@ -266,13 +316,17 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 			res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read %s: %v", rel, err))
 			return
 		}
-		findings, err := e.ScanBytes(data, opts.RepoRoot, rel, "", opts)
+		cres, err := e.ScanContent(ctx, data, opts.RepoRoot, rel, "", opts)
 		if err != nil {
 			res.Incomplete = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf("scan error on %s: %v", rel, err))
 			return
 		}
-		res.Findings = append(res.Findings, findings...)
+		if cres.Incomplete {
+			res.Incomplete = true
+		}
+		res.Warnings = append(res.Warnings, cres.Warnings...)
+		res.Findings = append(res.Findings, cres.Findings...)
 		if opts.Deep && opts.Profile == ProfilePublicStrict && len(data) <= 512*1024 {
 			if text, ok := PrepareScanText(data, false); ok {
 				deepChunks = append(deepChunks, struct {

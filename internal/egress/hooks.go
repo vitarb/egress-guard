@@ -2,6 +2,7 @@ package egress
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -366,36 +367,89 @@ var (
 	reInlineCodeFileAccess = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path)\s*\(\s*['"]([^'"]+)['"]`)
 )
 
-// sensitiveGlobProbes tests whether a shell wildcard argument (e.g. `.en?`, `.env*`, `id_*`, `*.key`)
-// could match a known protected credential file.
-var sensitiveGlobProbes = []string{
-	".env",
-	".envrc",
-	".env.local",
-	".env.production",
-	".netrc",
-	".npmrc",
-	".pypirc",
-	".git-credentials",
-	".pgpass",
-	".rclone.conf",
-	".s3cfg",
-	".vault-token",
-	".mysql_history",
-	".psql_history",
-	"auth.json",
-	"service.json",
-	"swarm.toml",
-	"pii-private.toml",
-	"credentials.json",
-	"kubeconfig",
-	"id_rsa",
-	"id_ed25519",
-	"id_ecdsa",
-	"id_dsa",
-	"server.key",
-	"private.pem",
-	"keystore.p12",
+func expandUserPath(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func isReadStyleTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "read_file", "read", "view_file", "view_file_outline", "view_code_item", "get_file":
+		return true
+	}
+	return false
+}
+
+func isContainerReadingCmd(cmdBase string) bool {
+	switch cmdBase {
+	case "pdftotext", "pdfinfo", "unzip", "zipinfo", "zcat", "gzcat", "gunzip", "gzip", "tar", "strings", "cat", "head", "tail", "less", "more", "python", "python3", "node", "ruby", "perl", "php":
+		return true
+	}
+	return false
+}
+
+// inspectContainerFile runs a bounded container/document content scan during PreToolUse
+// when a read tool or shell command targets a PDF, ZIP, Office XML, gzip, or tar file.
+func (e *Engine) inspectContainerFile(cwd, resolved string, checkMagic bool, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
+	if !isContainerFileExt(resolved) && !checkMagic {
+		return
+	}
+	diskPath := expandUserPath(resolved)
+	info, err := os.Stat(diskPath)
+	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
+		return
+	}
+	if !isContainerFileExt(resolved) {
+		f, oerr := os.Open(diskPath)
+		if oerr != nil {
+			return
+		}
+		var head [512]byte
+		n, _ := f.Read(head[:])
+		_ = f.Close()
+		if detectContainerKind(head[:n]) == "" {
+			return
+		}
+	}
+	if info.Size() > maxContainerExpandedSize {
+		*incomplete = true
+		*incompleteReason = "Blocked by egress-guard: document/archive exceeds 16 MiB pre-read inspection cap."
+		return
+	}
+	data, rerr := os.ReadFile(diskPath)
+	if rerr != nil {
+		*incomplete = true
+		*incompleteReason = "Blocked by egress-guard: unreadable document/archive during pre-read inspection."
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cres, serr := e.ScanContent(ctx, data, cwd, resolved, "", ScanOptions{
+		Profile:  ProfileCloudSession,
+		RepoRoot: cwd,
+	})
+	if serr != nil {
+		*incomplete = true
+		*incompleteReason = "Blocked by egress-guard: document inspection failed."
+		return
+	}
+	for _, f := range cres.Findings {
+		if f.Action == ActionBlock && !f.Advisory {
+			*blocked = append(*blocked, f)
+		}
+	}
+	if cres.Incomplete {
+		*incomplete = true
+		if len(cres.Warnings) > 0 {
+			*incompleteReason = "Incomplete document inspection: " + cres.Warnings[0]
+		} else {
+			*incompleteReason = "Incomplete document inspection; explicit confirmation required."
+		}
+	}
 }
 
 func resolveHookPath(cwd, raw string) string {
@@ -538,7 +592,7 @@ func matchesSensitiveGlob(arg string, extraGlobs []string) (bool, string) {
 		}
 		return false, ""
 	}
-	for _, probe := range sensitiveGlobProbes {
+	for _, probe := range SensitiveGlobProbes() {
 		if ok, _ := filepath.Match(basePat, probe); ok {
 			return true, "Shell glob matches protected credential file (" + probe + ")"
 		}
@@ -573,7 +627,7 @@ func isMessageOnlyFlag(cmdBase, prevFlag string) bool {
 // inspectShellCommand parses a shell command using mvdan.cc/sh/v3/syntax so actual command names,
 // unquoted file arguments, brace expansions, command substitutions, redirects, and inline scripts
 // are checked accurately without false positives on heredoc bodies, commit messages, or URLs.
-func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, ambiguous *bool, ambiguousReason *string) {
+func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
 	if strings.TrimSpace(cmdLine) == "" {
 		return
 	}
@@ -604,7 +658,7 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, am
 		})
 	}
 
-	checkFileArg := func(rawArg string) {
+	checkFileArg := func(rawArg string, checkContainers bool) {
 		rawArg = strings.TrimSpace(rawArg)
 		if rawArg == "" || isURLString(rawArg) {
 			return
@@ -634,6 +688,9 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, am
 				*blocked = append(*blocked, pf...)
 				return
 			}
+			if checkContainers {
+				e.inspectContainerFile(cwd, resolved, true, blocked, incomplete, incompleteReason)
+			}
 			if reAmbiguousConfigAccess.MatchString(resolved) {
 				*ambiguous = true
 				*ambiguousReason = "Access to sensitive config directory requires explicit confirmation."
@@ -655,7 +712,9 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, am
 		switch n := node.(type) {
 		case *syntax.Redirect:
 			if n.Word != nil {
-				checkFileArg(evalShellWord(n.Word))
+				// Only inspect container contents on input redirects (< / <>), never output redirects (> / >>).
+				isInputRedir := n.Op == syntax.RdrIn || n.Op == syntax.RdrInOut
+				checkFileArg(evalShellWord(n.Word), isInputRedir)
 			}
 			if n.Hdoc != nil {
 				return false
@@ -780,7 +839,7 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, am
 						}
 						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
 							if len(m) >= 2 {
-								checkFileArg(m[1])
+								checkFileArg(m[1], true)
 							}
 						}
 					}
@@ -806,19 +865,23 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, am
 					continue
 				}
 				prevFlag = ""
-				checkFileArg(a)
+				checkFileArg(a, isContainerReadingCmd(cmdBase))
 			}
 		}
 		return true
 	})
 }
 
-// inspectToolInvocation checks a tool call's arguments (paths, shell commands, written content).
-// Returns (decision: "allow"|"deny"|"force_ask", reason, findings).
+// inspectToolInvocation checks a tool call's arguments (paths, shell commands, written content,
+// and pre-read document/archive contents).
+// Returns (decision: "allow"|"deny"|"incomplete"|"force_ask", reason, findings).
 func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any) (string, string, []Finding) {
 	var blocked []Finding
+	incomplete := false
+	incompleteReason := ""
 	ambiguous := false
 	ambiguousReason := ""
+	readTool := isReadStyleTool(toolName)
 
 	checkPath := func(rawPath string) {
 		if isURLString(rawPath) {
@@ -831,6 +894,9 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 		if pf := e.ScanPathOnly(cwd, resolved, "", ProfileCloudSession); len(pf) > 0 {
 			blocked = append(blocked, pf...)
 			return
+		}
+		if readTool {
+			e.inspectContainerFile(cwd, resolved, false, &blocked, &incomplete, &incompleteReason)
 		}
 		if reAmbiguousConfigAccess.MatchString(resolved) {
 			ambiguous = true
@@ -864,7 +930,7 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 			if pathKeys[lk] {
 				checkPath(v)
 			} else if cmdKeys[lk] {
-				e.inspectShellCommand(cwd, v, &blocked, &ambiguous, &ambiguousReason)
+				e.inspectShellCommand(cwd, v, &blocked, &incomplete, &incompleteReason, &ambiguous, &ambiguousReason)
 			} else if contentKeys[lk] {
 				if f, err := e.ScanBytes([]byte(v), cwd, "tool-arg:"+key, "", ScanOptions{
 					Profile:     ProfileCloudSession,
@@ -907,6 +973,9 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 
 	if len(blocked) > 0 {
 		return "deny", summarizeFindings(blocked), blocked
+	}
+	if incomplete {
+		return "incomplete", incompleteReason, nil
 	}
 	if ambiguous {
 		return "force_ask", ambiguousReason, nil
@@ -958,6 +1027,9 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolCall.Name, payload.ToolCall.Args)
 		if decision == "allow" {
 			return json.Marshal(map[string]any{"decision": "allow"})
+		}
+		if decision == "incomplete" {
+			decision = "force_ask"
 		}
 		return json.Marshal(map[string]any{
 			"decision": decision,
@@ -1096,7 +1168,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 			})
 		}
 		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
-		if decision != "deny" {
+		if decision != "deny" && decision != "incomplete" {
 			return []byte("{}"), nil
 		}
 		return json.Marshal(map[string]any{
@@ -1197,7 +1269,7 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 
 	case "PreToolUse":
 		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
-		if decision != "deny" {
+		if decision != "deny" && decision != "incomplete" {
 			return []byte("{}"), nil
 		}
 		return json.Marshal(map[string]any{
@@ -1279,14 +1351,14 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 	switch req.Kind {
 	case "tool_call":
 		decision, reason, findings := e.inspectToolInvocation(req.CWD, req.ToolName, req.Args)
-		if decision == "deny" {
+		if decision == "deny" || decision == "incomplete" {
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}
 
 	case "user_bash":
 		decision, reason, findings := e.inspectToolInvocation(req.CWD, "bash", map[string]any{"command": req.Text})
-		if decision == "deny" {
+		if decision == "deny" || decision == "incomplete" {
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}

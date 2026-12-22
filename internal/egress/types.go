@@ -1,7 +1,7 @@
 package egress
 
 // Version identifies this scanner build for scan-cache invalidation.
-const Version = "0.1.0"
+const Version = "0.2.0"
 
 // Exit codes distinguish clean, blocked, and incomplete/error outcomes visibly.
 const (
@@ -53,6 +53,68 @@ type Finding struct {
 	Redacted    string  `json:"redacted"`
 	Advisory    bool    `json:"advisory,omitempty"`
 	Source      string  `json:"source,omitempty"`
+}
+
+// ContentResult represents the composable outcome of scanning a buffer, file, or container.
+// Expected coverage limits (encrypted archive/PDF, extraction caps, unavailable pdftotext)
+// populate Incomplete and Warnings rather than returning operational errors.
+type ContentResult struct {
+	Findings    []Finding
+	Warnings    []string
+	Incomplete  bool
+	Suppressed  bool
+	ContainsPDF bool
+}
+
+const (
+	maxAggFindings = 512
+	maxAggWarnings = 64
+)
+
+// Merge folds a child scan outcome into r while keeping findings/warnings bounded.
+func (r *ContentResult) Merge(other ContentResult) {
+	if other.Incomplete {
+		r.Incomplete = true
+	}
+	if other.Suppressed {
+		r.Suppressed = true
+	}
+	if other.ContainsPDF {
+		r.ContainsPDF = true
+	}
+	omittedBlock := false
+	omittedAny := false
+	for _, f := range other.Findings {
+		if len(r.Findings) >= maxAggFindings {
+			omittedAny = true
+			if f.Action == ActionBlock && !f.Advisory {
+				omittedBlock = true
+			}
+			continue
+		}
+		r.Findings = append(r.Findings, f)
+	}
+	if omittedBlock {
+		r.Incomplete = true
+	}
+	if omittedAny {
+		other.Warnings = append(other.Warnings, "finding output capped at 512 entries; additional findings omitted")
+	}
+	for _, w := range other.Warnings {
+		if len(r.Warnings) >= maxAggWarnings {
+			break
+		}
+		dup := false
+		for _, existing := range r.Warnings {
+			if existing == w {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			r.Warnings = append(r.Warnings, w)
+		}
+	}
 }
 
 // ScanResult aggregates all findings and operational coverage warnings.

@@ -9,6 +9,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/BurntSushi/toml"
 )
@@ -24,6 +25,10 @@ type PolicyConfig struct {
 	AllowedInfraPaths []string `toml:"allowed_infra_paths"`
 	// ExtraSensitiveFileGlobs adds additional sensitive file basenames/globs.
 	ExtraSensitiveFileGlobs []string `toml:"extra_sensitive_file_globs"`
+	// BannedWords blocks configured whole words/phrases in cloud-session and public-strict (allowed in git-private).
+	BannedWords []string `toml:"banned_words"`
+	// BlockCryptoAddresses blocks checksum-validated mainnet Bitcoin addresses in cloud-session and public-strict (default true).
+	BlockCryptoAddresses *bool `toml:"block_crypto_addresses"`
 	// AllowShallowGit permits shallow clones in pre-push instead of returning ExitIncomplete.
 	AllowShallowGit bool `toml:"allow_shallow_git"`
 	// PublicVisibilityTTLSeconds caches verified public GitHub repos (default 86400).
@@ -47,6 +52,7 @@ type PrivateConfig struct {
 	Addresses          []string `toml:"addresses"`
 	Names              []string `toml:"names"`
 	CustomSecrets      []string `toml:"custom_secrets"`
+	BannedWords        []string `toml:"banned_words"`
 	BlockCommitEmails  []string `toml:"block_commit_emails"`
 	WarnOnCommitEmails []string `toml:"warn_on_commit_emails"`
 }
@@ -73,11 +79,41 @@ type Config struct {
 	PrivatePath string
 	AllowPath   string
 	CurrentUser string
-	Policy      PolicyConfig
-	Private     PrivateConfig
-	Allow       AllowConfig
-	Warnings    []string
-	PolicyHash  string
+	Policy             PolicyConfig
+	Private            PrivateConfig
+	Allow              AllowConfig
+	Warnings           []string
+	PolicyHash         string
+	PolicyBannedWords  []string
+	PrivateBannedWords []string
+}
+
+func normalizeBannedList(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		normed := normalizePhrase(item)
+		if utf8.RuneCountInString(normed) < 3 {
+			continue
+		}
+		if _, dup := seen[normed]; dup {
+			continue
+		}
+		seen[normed] = struct{}{}
+		out = append(out, normed)
+	}
+	return out
+}
+
+// BlockCryptoAddressesEnabled returns true unless explicitly disabled in policy.toml.
+func (c *Config) BlockCryptoAddressesEnabled() bool {
+	if c == nil || c.Policy.BlockCryptoAddresses == nil {
+		return true
+	}
+	return *c.Policy.BlockCryptoAddresses
 }
 
 func resolveCurrentUser() string {
@@ -207,6 +243,8 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("read allowlist %s: %w", allowPath, err)
 	}
 
+	cfg.PolicyBannedWords = normalizeBannedList(cfg.Policy.BannedWords)
+	cfg.PrivateBannedWords = normalizeBannedList(cfg.Private.BannedWords)
 	cfg.PolicyHash = computePolicyHash(cfg)
 	return cfg, nil
 }

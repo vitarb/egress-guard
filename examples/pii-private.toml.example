@@ -14,8 +14,11 @@ addresses = []
 # Personal names (advisory warning in cloud sessions and public reviews; never auto-blocks alone).
 names = []
 
-# Optional extra literal canaries (avoid duplicating real credentials already caught by built-in rules).
+# Optional extra literal canaries (substring match; avoid duplicating real credentials already caught by built-in rules).
 custom_secrets = []
+
+# Whole-word private banned words/phrases (blocked across all profiles, Unicode boundary-safe, min 3 chars).
+banned_words = []
 
 # Optional commit author emails to block or warn on when pushing to public GitHub repos.
 block_commit_emails = []
