@@ -3,6 +3,7 @@ package egress
 import (
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -10,6 +11,9 @@ import (
 	blreport "github.com/betterleaks/betterleaks/v2/report"
 	blscan "github.com/betterleaks/betterleaks/v2/scan"
 )
+
+// reUpperSnakeIdent matches ALL_CAPS_SNAKE_CASE constant/variable references like VALKEY_PASS or DB_PASSWORD.
+var reUpperSnakeIdent = regexp.MustCompile(`^[A-Z][A-Z0-9]*_[A-Z0-9_]+$`)
 
 // betterleaksEngine wraps Betterleaks v2.0.3 in strict detection-only mode.
 // No validator or analyzer is ever instantiated, so zero network calls can occur
@@ -48,7 +52,7 @@ func getBetterleaksScanner() (*blscan.Scanner, error) {
 }
 
 // placeholderSubstrings suppresses obvious documentation/test template secret values.
-// Checked ONLY against the extracted Match.Value (never Match.Line).
+// Checked ONLY against the extracted Match.Value (never Match.Line) for generic rules.
 var placeholderSubstrings = []string{
 	"example",
 	"placeholder",
@@ -60,10 +64,42 @@ var placeholderSubstrings = []string{
 	"replace_me",
 	"dummy",
 	"redacted",
+	"docker-e2e",
+	"docker_e2e",
+	"e2e-pass",
+	"e2e_pass",
+	"e2e-secret",
+	"e2e_secret",
+	"test-pass",
+	"test_pass",
+	"test-secret",
+	"test_secret",
+	"dev-pass",
+	"dev_pass",
+	"local-pass",
+	"local_pass",
+	"fake-pass",
+	"fake_pass",
+	"sample-pass",
+	"sample_pass",
+	"demo-pass",
+	"demo_pass",
 	"000000000000",
 	"1234567890",
 	"xxxxxxxxxxxx",
 	"aaaaaaaaaaaa",
+}
+
+// isUnquotedConstantRef returns true when an extracted value is an unquoted ALL_CAPS_SNAKE_CASE
+// code identifier (e.g. `"VALKEY_PASSWORD": VALKEY_PASS` or `password = DB_PASS`) rather than a string literal.
+func isUnquotedConstantRef(val, full string) bool {
+	if !reUpperSnakeIdent.MatchString(val) {
+		return false
+	}
+	if strings.Contains(full, `"`+val+`"`) || strings.Contains(full, `'`+val+`'`) || strings.Contains(full, "`"+val+"`") {
+		return false
+	}
+	return true
 }
 
 func isObviousPlaceholder(f blreport.Finding) bool {
@@ -74,8 +110,11 @@ func isObviousPlaceholder(f blreport.Finding) bool {
 	lowVal := strings.ToLower(val)
 
 	switch f.RuleID {
-	case "generic-api-key":
+	case "generic-api-key", "generic-password":
 		if strings.HasPrefix(lowVal, "${") || strings.HasPrefix(lowVal, "<") || strings.HasPrefix(lowVal, "$") {
+			return true
+		}
+		if isUnquotedConstantRef(val, f.Match.Full) {
 			return true
 		}
 		for _, p := range placeholderSubstrings {

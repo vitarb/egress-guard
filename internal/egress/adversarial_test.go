@@ -136,6 +136,35 @@ func TestAdversarialShellASTAndZeroFP(t *testing.T) {
 	if dec != "allow" {
 		t.Errorf("edit_file Target comment MUST allow, got %q (%s)", dec, reason)
 	}
+
+	// Ensure agents can REMEDIATE/REMOVE a hardcoded secret via edit_file (Target skipped, Replacement still scanned!).
+	fakeGH := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+	decFix, reasonFix, _ := eng.inspectToolInvocation("/tmp/proj", "edit_file", map[string]any{
+		"Path":        "/tmp/proj/app.py",
+		"Target":      "TOKEN = '" + fakeGH + "'",
+		"Replacement": "TOKEN = os.environ['TOKEN']",
+	})
+	if decFix != "allow" {
+		t.Errorf("edit_file removing secret in Target MUST allow remediation, got %q (%s)", decFix, reasonFix)
+	}
+	decInject, _, _ := eng.inspectToolInvocation("/tmp/proj", "edit_file", map[string]any{
+		"Path":        "/tmp/proj/app.py",
+		"Target":      "TOKEN = ''",
+		"Replacement": "TOKEN = '" + fakeGH + "'",
+	})
+	if decInject != "deny" {
+		t.Errorf("edit_file introducing secret in Replacement MUST deny, got %q", decInject)
+	}
+
+	// Ensure unquoted ALL_CAPS constant references and docker-e2e test fixtures do not false-positive.
+	fixture := "VALKEY_PASS = \"rune-docker-e2e-pass-99\"\nenv = {\"VALKEY_PASSWORD\": VALKEY_PASS}\n"
+	resFix, ferr := eng.ScanContent(context.Background(), []byte(fixture), "/tmp/proj", "tools/durability-e2e/run_docker_e2e.py", "", ScanOptions{
+		Profile:     ProfileGitPrivate,
+		TreatAsText: true,
+	})
+	if ferr != nil || len(resFix.Findings) > 0 {
+		t.Errorf("benign docker-e2e fixture + constant identifier MUST allow, got err=%v findings=%+v", ferr, resFix.Findings)
+	}
 }
 
 func TestAdversarialRelativeGitPathsAndBatchScan(t *testing.T) {

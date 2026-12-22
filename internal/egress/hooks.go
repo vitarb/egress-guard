@@ -376,6 +376,14 @@ func expandUserPath(p string) string {
 	return p
 }
 
+func isEditStyleTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "edit_file", "edit", "multi_edit", "multiedit", "replace_file_content", "multi_replace_file_content":
+		return true
+	}
+	return false
+}
+
 func isReadStyleTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
 	case "read_file", "read", "view_file", "view_file_outline", "view_code_item", "get_file":
@@ -882,6 +890,13 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 	ambiguous := false
 	ambiguousReason := ""
 	readTool := isReadStyleTool(toolName)
+	editTool := isEditStyleTool(toolName)
+
+	// Old text being removed by an edit tool is skipped so agents can remediate/delete
+	// leaked secrets or false-positive literals instead of deadlocking on PreToolUse.
+	editRemovalKeys := map[string]bool{
+		"target": true, "old_string": true, "targetcontent": true, "target_content": true,
+	}
 
 	checkPath := func(rawPath string) {
 		if isURLString(rawPath) {
@@ -927,6 +942,9 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 		lk := strings.ToLower(key)
 		switch v := val.(type) {
 		case string:
+			if editTool && editRemovalKeys[lk] {
+				return
+			}
 			if pathKeys[lk] {
 				checkPath(v)
 			} else if cmdKeys[lk] {
