@@ -22,7 +22,8 @@ jobs:
           go test -race -v ./...
       - name: Build Static Binary & Smoke Check
         run: |
-          CGO_ENABLED=0 go build -trimpath -o ./egress-guard ./cmd/egress-guard
-          ./egress-guard version
-          ./egress-guard doctor-check
-          ./egress-guard scan --profile public-strict --strict-paths .
+          BIN="${RUNNER_TEMP}/egress-guard"
+          CGO_ENABLED=0 go build -trimpath -o "${BIN}" ./cmd/egress-guard
+          "${BIN}" version
+          "${BIN}" doctor-check
+          "${BIN}" scan --profile public-strict --strict-paths .
