@@ -23,7 +23,7 @@ Usage:
   egress-guard git-hook pre-commit
   egress-guard git-hook commit-msg <msg-file>
   egress-guard git-hook pre-push [--profile PROFILE] [remote-name] [remote-url]
-  egress-guard hook <agy|codex|pi>
+  egress-guard hook <agy|claude|codex|pi>
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
   egress-guard unquarantine [--list | --all | <conversation-id>]
@@ -194,7 +194,7 @@ func cmdGitHook(args []string) int {
 
 func cmdHook(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: egress-guard hook <agy|codex|pi>")
+		fmt.Fprintln(os.Stderr, "usage: egress-guard hook <agy|claude|codex|pi>")
 		return egress.ExitIncomplete
 	}
 	raw, err := io.ReadAll(os.Stdin)
@@ -213,6 +213,14 @@ func cmdHook(args []string) int {
 	switch args[0] {
 	case "agy":
 		out, err := eng.HandleAgyHook(raw)
+		if err != nil || len(out) == 0 {
+			fmt.Fprint(os.Stdout, "{}")
+			return 0
+		}
+		_, _ = os.Stdout.Write(out)
+		return 0
+	case "claude":
+		out, err := eng.HandleClaudeHook(raw)
 		if err != nil || len(out) == 0 {
 			fmt.Fprint(os.Stdout, "{}")
 			return 0
@@ -306,8 +314,8 @@ func cmdAllow(args []string) int {
 
 func cmdUnquarantine(args []string) int {
 	fs := flag.NewFlagSet("unquarantine", flag.ContinueOnError)
-	list := fs.Bool("list", false, "List currently quarantined Antigravity conversations")
-	all := fs.Bool("all", false, "Clear all quarantined Antigravity conversations")
+	list := fs.Bool("list", false, "List currently quarantined Antigravity/Claude sessions")
+	all := fs.Bool("all", false, "Clear all quarantined Antigravity/Claude sessions")
 	if err := fs.Parse(args); err != nil {
 		return egress.ExitIncomplete
 	}
@@ -318,43 +326,43 @@ func cmdUnquarantine(args []string) int {
 	}
 	eng := egress.NewEngine(cfg)
 	if *list {
-		recs, lerr := eng.ListAgyQuarantined()
+		recs, lerr := eng.ListQuarantinedSessions()
 		if lerr != nil {
 			fmt.Fprintf(os.Stderr, "[egress-guard] list quarantine failed: %v\n", lerr)
 			return egress.ExitIncomplete
 		}
 		if len(recs) == 0 {
-			fmt.Println("No quarantined Antigravity conversations.")
+			fmt.Println("No quarantined sessions.")
 			return 0
 		}
 		for _, r := range recs {
-			fmt.Printf("%s  blocked_at=%s  rules=%s\n", r.ConversationID, r.BlockedAt, r.Rules)
+			fmt.Printf("[%s] %s  blocked_at=%s  rules=%s\n", r.Harness, r.SessionID, r.BlockedAt, r.Rules)
 		}
 		return 0
 	}
 	if *all {
-		n, uerr := eng.UnquarantineAgy("", true)
+		n, uerr := eng.UnquarantineSession("", true)
 		if uerr != nil {
 			fmt.Fprintf(os.Stderr, "[egress-guard] unquarantine failed: %v\n", uerr)
 			return egress.ExitIncomplete
 		}
-		fmt.Printf("Cleared %d quarantined Antigravity conversation(s).\n", n)
+		fmt.Printf("Cleared %d quarantined session(s).\n", n)
 		return 0
 	}
 	rem := fs.Args()
 	if len(rem) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: egress-guard unquarantine [--list | --all | <conversation-id>]")
+		fmt.Fprintln(os.Stderr, "usage: egress-guard unquarantine [--list | --all | <session-id>]")
 		return egress.ExitIncomplete
 	}
-	n, uerr := eng.UnquarantineAgy(rem[0], false)
+	n, uerr := eng.UnquarantineSession(rem[0], false)
 	if uerr != nil {
 		fmt.Fprintf(os.Stderr, "[egress-guard] unquarantine failed: %v\n", uerr)
 		return egress.ExitIncomplete
 	}
 	if n == 0 {
-		fmt.Printf("Conversation %s was not quarantined.\n", rem[0])
+		fmt.Printf("Session %s was not quarantined.\n", rem[0])
 	} else {
-		fmt.Printf("Cleared quarantine for conversation %s.\n", rem[0])
+		fmt.Printf("Cleared quarantine for session %s.\n", rem[0])
 	}
 	return 0
 }

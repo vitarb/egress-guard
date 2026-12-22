@@ -239,8 +239,8 @@ func TestAgyPreInvocationQuarantinePreventsHistoryFlush(t *testing.T) {
 	}
 
 	// Layer 2 defense-in-depth: even if quarantine cache is wiped, unsent transcript steps catch it!
-	if _, err := eng.UnquarantineAgy(cid, false); err != nil {
-		t.Fatalf("UnquarantineAgy error: %v", err)
+	if _, err := eng.UnquarantineSession(cid, false); err != nil {
+		t.Fatalf("UnquarantineSession error: %v", err)
 	}
 	tdir := t.TempDir()
 	tp := filepath.Join(tdir, "transcript.jsonl")
@@ -278,6 +278,7 @@ func TestAgyPreInvocationQuarantinePreventsHistoryFlush(t *testing.T) {
 		"egress-guard unquarantine --all",
 		"egress-guard allow --repo /tmp --path x --rule r --fingerprint f",
 		"rm -rf ~/.cache/egress-guard/agy-tainted",
+		"rm -rf ~/.cache/egress-guard/claude-tainted",
 	} {
 		dec, _, _ := eng.inspectToolInvocation("/tmp/repo", "run_command", map[string]any{"CommandLine": cmd})
 		if dec != "deny" {
@@ -303,5 +304,125 @@ func TestAgyPreInvocationQuarantinePreventsHistoryFlush(t *testing.T) {
 	piResp := eng.HandlePiHook(PiHookRequest{Kind: "input", CWD: "/tmp/repo", Text: "debug " + dbURI})
 	if piResp.Decision != "allow" {
 		t.Fatalf("EGRESS_GUARD_DISABLED=1 should bypass Pi hook, got %+v", piResp)
+	}
+}
+
+func TestClaudeHookContractAndPostToolQuarantine(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+
+	sid := "claude-sess-42"
+	dbURI := "postgres://" + "billing:" + "SuperSecret99!" + "@db.internal:5432/prod"
+	ssn := "234" + "-" + "45" + "-" + "6789"
+
+	callClaude := func(payload map[string]any) map[string]any {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := eng.HandleClaudeHook(raw)
+		if err != nil {
+			t.Fatalf("HandleClaudeHook error: %v", err)
+		}
+		var resp map[string]any
+		if err := json.Unmarshal(out, &resp); err != nil {
+			t.Fatalf("invalid JSON %q: %v", string(out), err)
+		}
+		return resp
+	}
+
+	// 1. UserPromptSubmit blocks SSN cleanly.
+	r1 := callClaude(map[string]any{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "sess-prompt-1",
+		"cwd":             "/tmp/proj",
+		"prompt":          "check SSN " + ssn,
+	})
+	if r1["decision"] != "block" {
+		t.Fatalf("UserPromptSubmit expected block, got %+v", r1)
+	}
+
+	// 2. PreToolUse denies Read .env and Bash cat $(echo .env) with hookSpecificOutput.
+	for _, tc := range []map[string]any{
+		{"hook_event_name": "PreToolUse", "session_id": "s2", "cwd": "/tmp/proj", "tool_name": "Read", "tool_input": map[string]any{"file_path": "/tmp/proj/.env"}},
+		{"hook_event_name": "PreToolUse", "session_id": "s2", "cwd": "/tmp/proj", "tool_name": "Bash", "tool_input": map[string]any{"command": "cat $(echo .env)"}},
+		{"hook_event_name": "PreToolUse", "session_id": "s2", "cwd": "/tmp/proj", "tool_name": "Edit", "tool_input": map[string]any{"file_path": "/tmp/proj/app.py", "old_string": "x = 1", "new_string": "DB = '" + dbURI + "'"}},
+	} {
+		r := callClaude(tc)
+		hso, _ := r["hookSpecificOutput"].(map[string]any)
+		if hso == nil || hso["permissionDecision"] != "deny" {
+			t.Fatalf("PreToolUse %v expected permissionDecision=deny, got %+v", tc["tool_name"], r)
+		}
+	}
+
+	// 3. PostToolUse halts turn (continue: false) AND quarantines session_id so --resume cannot flush secret tool_result.
+	rPost := callClaude(map[string]any{
+		"hook_event_name": "PostToolUse",
+		"session_id":      sid,
+		"cwd":             "/tmp/proj",
+		"tool_name":       "Read",
+		"tool_input":      map[string]any{"file_path": "/tmp/proj/notes.txt"},
+		"tool_response":   map[string]any{"file": map[string]any{"content": "staging db: " + dbURI}},
+	})
+	if cont, ok := rPost["continue"].(bool); !ok || cont {
+		t.Fatalf("PostToolUse expected continue=false, got %+v", rPost)
+	}
+
+	// 4. Subsequent clean UserPromptSubmit on SAME session_id MUST block (Layer 1 quarantine).
+	rResume := callClaude(map[string]any{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      sid,
+		"cwd":             "/tmp/proj",
+		"prompt":          "clean follow up after post tool halt",
+	})
+	if rResume["decision"] != "block" {
+		t.Fatalf("clean prompt on quarantined Claude session MUST block, got %+v", rResume)
+	}
+
+	// 5. Layer 2: even if quarantine cache is wiped, unsent tool_result in transcript_path MUST block.
+	if _, err := eng.UnquarantineSession(sid, false); err != nil {
+		t.Fatalf("UnquarantineSession error: %v", err)
+	}
+	tp := filepath.Join(t.TempDir(), "claude_transcript.jsonl")
+	trLines := strings.Join([]string{
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Read"}]}}`,
+		`{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"db=` + dbURI + `"}]}}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(tp, []byte(trLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rLayer2 := callClaude(map[string]any{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      sid,
+		"transcript_path": tp,
+		"cwd":             "/tmp/proj",
+		"prompt":          "clean follow up",
+	})
+	if rLayer2["decision"] != "block" {
+		t.Fatalf("Layer 2 Claude transcript check MUST block even after cache wipe, got %+v", rLayer2)
+	}
+
+	// 6. Fresh session with clean prompt passes cleanly.
+	rFresh := callClaude(map[string]any{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      "fresh-claude-session",
+		"cwd":             "/tmp/proj",
+		"prompt":          "Read README.md",
+	})
+	if rFresh["decision"] == "block" {
+		t.Fatalf("fresh clean Claude session MUST allow, got %+v", rFresh)
+	}
+
+	// 7. EGRESS_GUARD_DISABLED=1 bypasses Claude hook cleanly.
+	t.Setenv("EGRESS_GUARD_DISABLED", "1")
+	rBypass := callClaude(map[string]any{
+		"hook_event_name": "UserPromptSubmit",
+		"session_id":      sid,
+		"transcript_path": tp,
+		"cwd":             "/tmp/proj",
+		"prompt":          "check SSN " + ssn,
+	})
+	if len(rBypass) != 0 {
+		t.Fatalf("EGRESS_GUARD_DISABLED=1 should bypass Claude hook, got %+v", rBypass)
 	}
 }

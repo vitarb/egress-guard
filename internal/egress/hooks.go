@@ -22,18 +22,24 @@ func isHookDisabled() bool {
 	return os.Getenv("EGRESS_GUARD_DISABLED") == "1"
 }
 
-// AgyQuarantineRecord marks an Antigravity conversation whose unsent trajectory
-// contains a previously blocked USER_INPUT step (Antigravity retains rejected
-// USER_INPUT steps in conversation history after PreInvocation termination).
+// SessionQuarantineRecord marks a harness session (Antigravity conversationId or
+// Claude Code session_id) whose unsent trajectory retains a previously blocked prompt
+// or sensitive tool output that would flush to the cloud LLM on a later clean turn.
 // Never stores raw secret values — only rule summaries and metadata.
-type AgyQuarantineRecord struct {
-	ConversationID string `json:"conversation_id"`
-	BlockedAt      string `json:"blocked_at"`
-	Rules          string `json:"rules"`
+type SessionQuarantineRecord struct {
+	Harness   string `json:"harness"`
+	SessionID string `json:"session_id"`
+	BlockedAt string `json:"blocked_at"`
+	Rules     string `json:"rules"`
 }
 
-func (e *Engine) agyQuarantineDir() string {
-	return filepath.Join(e.Cfg.CacheDir, "agy-tainted")
+func (e *Engine) quarantineDir(harness string) string {
+	switch harness {
+	case "claude":
+		return filepath.Join(e.Cfg.CacheDir, "claude-tainted")
+	default:
+		return filepath.Join(e.Cfg.CacheDir, "agy-tainted")
+	}
 }
 
 func safeConversationFilename(conversationID string) string {
@@ -56,16 +62,16 @@ func safeConversationFilename(conversationID string) string {
 	return "cid-" + hex.EncodeToString(sum[:16]) + ".json"
 }
 
-func (e *Engine) agyQuarantinePath(conversationID string) string {
-	name := safeConversationFilename(conversationID)
+func (e *Engine) sessionQuarantinePath(harness, sessionID string) string {
+	name := safeConversationFilename(sessionID)
 	if name == "" {
 		return ""
 	}
-	return filepath.Join(e.agyQuarantineDir(), name)
+	return filepath.Join(e.quarantineDir(harness), name)
 }
 
-func (e *Engine) isAgyConversationQuarantined(conversationID string) (*AgyQuarantineRecord, bool) {
-	p := e.agyQuarantinePath(conversationID)
+func (e *Engine) isSessionQuarantined(harness, sessionID string) (*SessionQuarantineRecord, bool) {
+	p := e.sessionQuarantinePath(harness, sessionID)
 	if p == "" {
 		return nil, false
 	}
@@ -73,19 +79,25 @@ func (e *Engine) isAgyConversationQuarantined(conversationID string) (*AgyQuaran
 	if err != nil {
 		return nil, false
 	}
-	var rec AgyQuarantineRecord
+	var rec SessionQuarantineRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
-		// Fail closed on corrupt quarantine marker so tainted history cannot flush.
-		return &AgyQuarantineRecord{
-			ConversationID: conversationID,
-			Rules:          "earlier blocked prompt",
+		return &SessionQuarantineRecord{
+			Harness:   harness,
+			SessionID: sessionID,
+			Rules:     "earlier blocked content",
 		}, true
+	}
+	if rec.Harness == "" {
+		rec.Harness = harness
+	}
+	if rec.SessionID == "" {
+		rec.SessionID = sessionID
 	}
 	return &rec, true
 }
 
-func (e *Engine) quarantineAgyConversation(conversationID, rules string) {
-	p := e.agyQuarantinePath(conversationID)
+func (e *Engine) quarantineSession(harness, sessionID, rules string) {
+	p := e.sessionQuarantinePath(harness, sessionID)
 	if p == "" {
 		return
 	}
@@ -93,10 +105,11 @@ func (e *Engine) quarantineAgyConversation(conversationID, rules string) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
 	}
-	rec := AgyQuarantineRecord{
-		ConversationID: conversationID,
-		BlockedAt:      time.Now().UTC().Format(time.RFC3339),
-		Rules:          rules,
+	rec := SessionQuarantineRecord{
+		Harness:   harness,
+		SessionID: sessionID,
+		BlockedAt: time.Now().UTC().Format(time.RFC3339),
+		Rules:     rules,
 	}
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -109,64 +122,157 @@ func (e *Engine) quarantineAgyConversation(conversationID, rules string) {
 	_ = os.Rename(tmp, p)
 }
 
-// ListAgyQuarantined returns all currently quarantined Antigravity conversations.
-func (e *Engine) ListAgyQuarantined() ([]AgyQuarantineRecord, error) {
-	entries, err := os.ReadDir(e.agyQuarantineDir())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
+// ListQuarantinedSessions returns all quarantined Antigravity and Claude sessions.
+func (e *Engine) ListQuarantinedSessions() ([]SessionQuarantineRecord, error) {
+	var out []SessionQuarantineRecord
+	for _, harness := range []string{"agy", "claude"} {
+		dir := e.quarantineDir(harness)
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
 		}
-		return nil, err
-	}
-	var out []AgyQuarantineRecord
-	for _, ent := range entries {
-		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-			continue
-		}
-		data, rerr := os.ReadFile(filepath.Join(e.agyQuarantineDir(), ent.Name()))
-		if rerr != nil {
-			continue
-		}
-		var rec AgyQuarantineRecord
-		if json.Unmarshal(data, &rec) == nil {
-			out = append(out, rec)
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+				continue
+			}
+			data, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))
+			if rerr != nil {
+				continue
+			}
+			var rec SessionQuarantineRecord
+			if json.Unmarshal(data, &rec) == nil {
+				if rec.Harness == "" {
+					rec.Harness = harness
+				}
+				out = append(out, rec)
+			}
 		}
 	}
 	return out, nil
 }
 
-// UnquarantineAgy removes one or all Antigravity conversation quarantine markers.
-func (e *Engine) UnquarantineAgy(conversationID string, all bool) (int, error) {
-	if all {
-		entries, err := os.ReadDir(e.agyQuarantineDir())
-		if err != nil {
-			if os.IsNotExist(err) {
-				return 0, nil
+// UnquarantineSession removes one or all quarantined Antigravity/Claude session markers.
+func (e *Engine) UnquarantineSession(sessionID string, all bool) (int, error) {
+	removed := 0
+	for _, harness := range []string{"agy", "claude"} {
+		if all {
+			dir := e.quarantineDir(harness)
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return removed, err
 			}
-			return 0, err
-		}
-		removed := 0
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
-				continue
+			for _, ent := range entries {
+				if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+					continue
+				}
+				if os.Remove(filepath.Join(dir, ent.Name())) == nil {
+					removed++
+				}
 			}
-			if os.Remove(filepath.Join(e.agyQuarantineDir(), ent.Name())) == nil {
-				removed++
+			continue
+		}
+		p := e.sessionQuarantinePath(harness, sessionID)
+		if p == "" {
+			return 0, fmt.Errorf("empty session/conversation ID")
+		}
+		if err := os.Remove(p); err == nil {
+			removed++
+		} else if !os.IsNotExist(err) {
+			return removed, err
+		}
+	}
+	return removed, nil
+}
+
+// inspectUnsentClaudeTranscript scans trailing Claude Code transcript JSONL entries
+// after the last assistant end_turn text message for unsent tool_result blocks that
+// contain blocking secrets/PII (defense-in-depth if quarantine cache was cleared).
+func (e *Engine) inspectUnsentClaudeTranscript(transcriptPath, cwd string) (bool, string) {
+	tp := strings.TrimSpace(transcriptPath)
+	if tp == "" {
+		return false, ""
+	}
+	f, err := os.Open(tp)
+	if err != nil {
+		return false, ""
+	}
+	defer f.Close()
+
+	var trailingToolResults []string
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var raw map[string]any
+		if json.Unmarshal([]byte(line), &raw) != nil {
+			continue
+		}
+		typ, _ := raw["type"].(string)
+		msg, _ := raw["message"].(map[string]any)
+		role := ""
+		if msg != nil {
+			role, _ = msg["role"].(string)
+		}
+		// An assistant message without tool_use marks a completed turn boundary.
+		if typ == "assistant" || role == "assistant" {
+			hasToolUse := false
+			if msg != nil {
+				if content, ok := msg["content"].([]any); ok {
+					for _, blk := range content {
+						if m, ok := blk.(map[string]any); ok && m["type"] == "tool_use" {
+							hasToolUse = true
+						}
+					}
+				}
+			}
+			if !hasToolUse {
+				trailingToolResults = trailingToolResults[:0]
+			}
+			continue
+		}
+		if msg != nil {
+			if content, ok := msg["content"].([]any); ok {
+				for _, blk := range content {
+					m, ok := blk.(map[string]any)
+					if !ok || m["type"] != "tool_result" {
+						continue
+					}
+					if b, merr := json.Marshal(m["content"]); merr == nil {
+						trailingToolResults = append(trailingToolResults, string(b))
+					}
+				}
 			}
 		}
-		return removed, nil
 	}
-	p := e.agyQuarantinePath(conversationID)
-	if p == "" {
-		return 0, fmt.Errorf("empty conversation ID")
-	}
-	if err := os.Remove(p); err != nil {
-		if os.IsNotExist(err) {
-			return 0, nil
+	for _, tr := range trailingToolResults {
+		findings, serr := e.ScanBytes([]byte(tr), cwd, "claude-tool-result-history", "", ScanOptions{
+			Profile:     ProfileCloudSession,
+			RepoRoot:    cwd,
+			TreatAsText: true,
+		})
+		if serr != nil {
+			continue
 		}
-		return 0, err
+		var blocked []Finding
+		for _, x := range findings {
+			if x.Action == ActionBlock {
+				blocked = append(blocked, x)
+			}
+		}
+		if len(blocked) > 0 {
+			return true, summarizeFindings(blocked)
+		}
 	}
-	return 1, nil
+	return false, ""
 }
 
 // inspectUnsentAgyTranscript checks Antigravity transcript JSONL steps occurring after
@@ -511,7 +617,8 @@ func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, am
 		}
 		for _, expanded := range expandSimpleBraces(rawArg) {
 			lowExp := strings.ToLower(filepath.ToSlash(expanded))
-			if strings.Contains(lowExp, "/agy-tainted") || strings.HasSuffix(lowExp, "agy-tainted") {
+			if strings.Contains(lowExp, "/agy-tainted") || strings.HasSuffix(lowExp, "agy-tainted") ||
+				strings.Contains(lowExp, "/claude-tainted") || strings.HasSuffix(lowExp, "claude-tainted") {
 				addShellBlock("shell.guard-tamper", "Agent shell command may not access egress-guard quarantine state", expanded)
 				return
 			}
@@ -745,6 +852,7 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 	}
 	contentKeys := map[string]bool{
 		"content": true, "codecontent": true, "replacement": true, "target": true,
+		"new_string": true, "old_string": true,
 		"input": true, "patch": true, "text": true, "body": true, "prompt": true, "message": true,
 	}
 
@@ -860,7 +968,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		// Layer 1: Check persistent quarantine for this conversation across ALL invocationNum values.
 		// Antigravity retains rejected USER_INPUT steps in conversation history, so sending a later
 		// clean message in the same conversation would otherwise flush earlier blocked prompts to the cloud.
-		if rec, ok := e.isAgyConversationQuarantined(payload.ConversationID); ok {
+		if rec, ok := e.isSessionQuarantined("agy", payload.ConversationID); ok {
 			return terminateAgy(fmt.Sprintf(
 				"Blocked by egress-guard: this conversation is quarantined (%s) because Antigravity retains earlier blocked prompts in history and would flush them to the cloud model. Start a new session (/new) to continue safely, or use local zero-egress `pi-safe` for sensitive material.",
 				rec.Rules,
@@ -869,7 +977,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 
 		// Layer 2: Defense-in-depth inspection of unsent steps in transcriptPath (after last PLANNER_RESPONSE).
 		if tainted, reason := e.inspectUnsentAgyTranscript(payload.TranscriptPath, payload.CWD); tainted {
-			e.quarantineAgyConversation(payload.ConversationID, reason)
+			e.quarantineSession("agy", payload.ConversationID, reason)
 			return terminateAgy(fmt.Sprintf(
 				"Blocked by egress-guard: unsent conversation history contains blocked material (%s) that would flush to the cloud model. Conversation is now quarantined — start a new session (/new) to continue safely, or use local zero-egress `pi-safe` for sensitive material.",
 				reason,
@@ -897,10 +1005,146 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 			return json.Marshal(map[string]any{})
 		}
 		summary := summarizeFindings(blocked)
-		e.quarantineAgyConversation(payload.ConversationID, summary)
+		e.quarantineSession("agy", payload.ConversationID, summary)
 		return terminateAgy(
 			summary + " — conversation quarantined so this blocked prompt cannot flush to the cloud on a later message. Start a new session (/new) to continue safely, or use local zero-egress `pi-safe` for sensitive material.",
 		)
+
+	default:
+		return []byte("{}"), nil
+	}
+}
+
+// HandleClaudeHook processes Claude Code hook stdin JSON (UserPromptSubmit, PreToolUse, PostToolUse).
+func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
+	if isHookDisabled() {
+		return []byte("{}"), nil
+	}
+	var payload struct {
+		HookEventName  string         `json:"hook_event_name"`
+		SessionID      string         `json:"session_id"`
+		TranscriptPath string         `json:"transcript_path"`
+		CWD            string         `json:"cwd"`
+		Prompt         string         `json:"prompt"`
+		ToolName       string         `json:"tool_name"`
+		ToolInput      map[string]any `json:"tool_input"`
+		ToolResponse   any            `json:"tool_response"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return []byte("{}"), nil
+	}
+
+	switch payload.HookEventName {
+	case "UserPromptSubmit":
+		// Layer 1: Block immediately if this Claude session was quarantined by a prior PostToolUse halt.
+		// Claude Code retains the unsent tool_result in its transcript after PostToolUse `continue: false`,
+		// so resuming or sending another message in the same session would otherwise flush that secret.
+		if rec, ok := e.isSessionQuarantined("claude", payload.SessionID); ok {
+			return json.Marshal(map[string]any{
+				"decision": "block",
+				"reason": fmt.Sprintf(
+					"Blocked by egress-guard: this Claude session is quarantined (%s) because an earlier sensitive tool output remains in the session transcript and would flush to the cloud on your next message. Start a fresh session (/clear or new claude session) to continue safely.",
+					rec.Rules,
+				),
+			})
+		}
+		// Layer 2: Defense-in-depth inspection of unsent tool_result blocks in transcript_path.
+		if tainted, reason := e.inspectUnsentClaudeTranscript(payload.TranscriptPath, payload.CWD); tainted {
+			e.quarantineSession("claude", payload.SessionID, reason)
+			return json.Marshal(map[string]any{
+				"decision": "block",
+				"reason": fmt.Sprintf(
+					"Blocked by egress-guard: unsent session transcript contains blocked tool output (%s) that would flush to the cloud model. Session is now quarantined — start a fresh session (/clear or new claude session) to continue safely.",
+					reason,
+				),
+			})
+		}
+
+		if strings.TrimSpace(payload.Prompt) == "" {
+			return []byte("{}"), nil
+		}
+		findings, err := e.ScanBytes([]byte(payload.Prompt), payload.CWD, "user-prompt", "", ScanOptions{
+			Profile:     ProfileCloudSession,
+			RepoRoot:    payload.CWD,
+			TreatAsText: true,
+		})
+		if err != nil {
+			return []byte("{}"), nil
+		}
+		var blocked []Finding
+		for _, f := range findings {
+			if f.Action == ActionBlock {
+				blocked = append(blocked, f)
+			}
+		}
+		if len(blocked) == 0 {
+			return []byte("{}"), nil
+		}
+		return json.Marshal(map[string]any{
+			"decision": "block",
+			"reason":   summarizeFindings(blocked) + " (use local zero-egress `pi-safe` for sensitive data).",
+		})
+
+	case "PreToolUse":
+		if rec, ok := e.isSessionQuarantined("claude", payload.SessionID); ok {
+			return json.Marshal(map[string]any{
+				"hookSpecificOutput": map[string]any{
+					"hookEventName":            "PreToolUse",
+					"permissionDecision":       "deny",
+					"permissionDecisionReason": fmt.Sprintf("Blocked by egress-guard: session is quarantined (%s). Start a fresh session to continue safely.", rec.Rules),
+				},
+			})
+		}
+		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
+		if decision != "deny" {
+			return []byte("{}"), nil
+		}
+		return json.Marshal(map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":            "PreToolUse",
+				"permissionDecision":       "deny",
+				"permissionDecisionReason": reason,
+			},
+		})
+
+	case "PostToolUse":
+		var respText string
+		switch v := payload.ToolResponse.(type) {
+		case string:
+			respText = v
+		default:
+			if b, err := json.Marshal(v); err == nil {
+				respText = string(b)
+			}
+		}
+		if strings.TrimSpace(respText) == "" {
+			return []byte("{}"), nil
+		}
+		findings, err := e.ScanBytes([]byte(respText), payload.CWD, "tool-response:"+payload.ToolName, "", ScanOptions{
+			Profile:     ProfileCloudSession,
+			RepoRoot:    payload.CWD,
+			TreatAsText: true,
+		})
+		if err != nil {
+			return []byte("{}"), nil
+		}
+		var blocked []Finding
+		for _, f := range findings {
+			if f.Action == ActionBlock {
+				blocked = append(blocked, f)
+			}
+		}
+		if len(blocked) == 0 {
+			return []byte("{}"), nil
+		}
+		summary := summarizeFindings(blocked)
+		e.quarantineSession("claude", payload.SessionID, summary)
+		return json.Marshal(map[string]any{
+			"continue":   false,
+			"stopReason": summary + " — turn halted and session quarantined so sensitive tool output cannot flush on a later message. Start a fresh session (/clear or new claude session) to continue safely.",
+			"decision":   "block",
+			"reason":     summary + " — sensitive tool output detected; session quarantined.",
+		})
 
 	default:
 		return []byte("{}"), nil
