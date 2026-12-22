@@ -1,23 +1,30 @@
 # egress-guard
 
-Lightweight, zero-network local secret and PII egress scanner for Git hooks, cloud coding-agent harnesses (Antigravity, Codex, Pi), and publishing workflows.
+Lightweight, zero-network local secret and PII egress scanner for Git hooks, cloud coding agents (Antigravity, Codex, Pi), and publishing pipelines.
 
-## Architecture
+Runs as a single static Go binary (`CGO_ENABLED=0`, ~2 ms path guard, zero outbound HTTP) with a POSIX shell AST parser, full reachable Git history scanning, fail-closed cloud-agent hooks, and an optional offline CPU-only GLiNER2 prose reviewer.
 
-- **Single static Go binary** (`egress-guard`, `<5 ms` startup) embedding [Betterleaks v2.0.3](https://github.com/betterleaks/betterleaks) in strict detection-only mode (no validators, no analyzers, no inline allow-signatures, zero outbound HTTP).
-- **Hard deterministic rules** for armored private keys (requiring encoded payloads, avoiding regex/doc false positives), sensitive credential files (`.env`, `auth.json`, `service.json`, `swarm.toml`, `~/.ssh/id_*`, `~/.aws/credentials`, `~/.kube/config`, `*.key`/`*.pem`/`*.p12`), DB connection strings with passwords, Luhn-validated payment cards, contextual SSNs, ISO-13616 IBANs, Tailscale/CGNAT addresses, home paths, and owner-only personal canaries (`~/.config/egress-guard/pii-private.toml`, mode `0600`).
-- **Git 2.56+ native named hooks** (`pre-commit` over staged index blobs, `commit-msg`, and `pre-push` over full newly reachable commit/tag/blob history with cached GitHub visibility lookup).
-- **Cloud coding-agent hooks** covering prompts, tool calls (`mvdan.cc/sh/v3/syntax` POSIX shell AST parser), and tool outputs (`Antigravity`, `Codex`, and `Pi` — including an ephemeral per-sandbox Unix socket mode `serve-uds` so `pii-private.toml` stays outside bubblewrap sandboxes). Cloud Pi sessions fail closed on scanner/transport failure (set `EGRESS_GUARD_FAIL_OPEN=1` for emergency operator recovery).
-- **Optional advisory CPU-only GLiNER2-PII prose reviewer** (`python/egress_pii.py`) for deep public document reviews (never touches GPUs, strictly offline, advisory-only with empirically calibrated per-label thresholds).
-- **Strict redaction & visible coverage**: never prints raw matched secret values; returns `0` (clean), `10` (blocked), or `20` (incomplete scan / error).
+## Features
+
+- **Detection-only Betterleaks v2.0.3 Go SDK:** Embeds 250+ credential detectors with BPE token efficiency filtering and recursive base64/URL decoding (depth 2). No validators or analyzers are instantiated, so zero network calls can occur even if `BETTERLEAKS_VALIDATE=1` is inherited.
+- **Hard deterministic rules:** Armored RSA/EC/Ed25519/PKCS#8/PGP private key blocks (multiline, single-line, and JSON `\n`-escaped), database/broker URIs with passwords (including `@` in passwords), Luhn-validated payment cards, contextual US SSNs, ISO-13616 IBANs, Tailscale DNS/IPv4/IPv6 (`*.ts.net`, `100.64.0.0/10`, `fd7a:115c:a1e0::/48`), NUL-byte/UTF-16 smuggling, and protected credential files (`.env`, `.envrc`, `~/.ssh/id_*`, `~/.aws/*`, `~/.kube/config`, `~/.docker/config.json`, `~/.git-credentials`, `.netrc`, `.rclone.conf`, `.s3cfg`, `*.key`/`*.pem`/`*.p12`, `/proc/*/environ`).
+- **POSIX shell AST inspection (`mvdan.cc/sh/v3/syntax`):** Catches `cat .env`, `cat .e''nv`, `cat .en?`, `cat $(echo .env)`, `cat .e{n,}v`, `env`/`printenv`/`export -p`/`declare -p`, and `python3 -c "open('.env')"` without false-positiving on heredocs, commit messages, or URLs.
+- **Git 2.56+ native named hooks:** Coexists cleanly with repo-local `core.hooksPath` and worktrees. `pre-commit` scans staged index blobs directly; `pre-push` walks full newly reachable commit, tag, branch-name, and blob history (catching secrets committed then deleted) and caches GitHub remote visibility via `gh repo view` (failing safe to `public-strict`).
+- **Cloud coding-agent hooks:** Built-in adapters for Antigravity (`PreToolUse`, `PreInvocation`), Codex (`UserPromptSubmit`, `PreToolUse`, `PostToolUse`), and Pi (`integrations/pi/egress-guard.ts` across all 6 lifecycle hooks + OpenAI/Responses/Anthropic/Gemini payloads + ephemeral `serve-uds` socket isolation for bubblewrap sandboxes). Cloud Pi sessions fail closed on scanner/transport errors (`EGRESS_GUARD_FAIL_OPEN=1` provides an explicit emergency override).
+- **Optional offline CPU-only GLiNER2 prose reviewer (`python/egress_pii.py`):** Runs strictly on CPU (`CUDA_VISIBLE_DEVICES=""`) in advisory mode for `--deep` public document reviews using empirically calibrated per-label thresholds.
+- **Strict redaction & visible coverage:** Never prints raw matched secret values; exits `0` (clean), `10` (blocked), or `20` (incomplete scan / error).
 
 ## Threat-Model Boundary
 
-`egress-guard` prevents **accidental disclosure** and **realistic indirect prompt-injection tricks** (credential files, `.env` / shell quoting / brace expansion / command substitution / `/proc/*/environ`, NUL-byte/UTF-16 smuggling, escaped PEM/Ed25519/PGP keys, Tailscale IPv4/IPv6, Git history leaks, and multi-provider Pi payloads). Arbitrary Turing-complete local code execution performing custom cryptographic/steganographic encoding (e.g., custom XOR in an unsandboxed shell) is explicitly out of scope—use OS network isolation (`bwrap --unshare-net`) as the hard boundary for truly confidential work.
+`egress-guard` prevents **accidental disclosure** and **realistic indirect prompt-injection tricks**. Arbitrary Turing-complete local code execution performing custom cryptographic/steganographic encoding (e.g., custom XOR in an unsandboxed shell) is explicitly out of scope—use OS network isolation (`bwrap --unshare-net`) as the hard boundary for confidential work.
 
 ## Build & Install
 
+Requires Go 1.26+.
+
 ```bash
+git clone https://github.com/vitarb/egress-guard.git
+cd egress-guard
 CGO_ENABLED=0 go build -trimpath -o ~/.local/bin/egress-guard ./cmd/egress-guard
 egress-guard doctor-check
 ```
@@ -40,7 +47,13 @@ egress-guard doctor-check
     command = egress-guard git-hook pre-push
 ```
 
-### 2. CLI Scanning
+### 2. Cloud Coding Agents
+
+- **Antigravity (`~/.gemini/config/hooks.json`):** Wire `PreToolUse` (`matcher: "*"`) and `PreInvocation` to `egress-guard hook agy`.
+- **Codex (`~/.codex/hooks.json`):** Wire `UserPromptSubmit`, `PreToolUse` (`matcher: "*"`), and `PostToolUse` (`matcher: "*"`) to `egress-guard hook codex`.
+- **Pi (`~/.pi/agent/extensions/egress-guard.ts`):** Symlink `integrations/pi/egress-guard.ts`; managed local loopback endpoints in `~/.pi/agent/models.json` bypass cloud gating automatically.
+
+### 3. CLI Scanning
 
 ```bash
 egress-guard scan --profile public-strict README.md
@@ -48,11 +61,19 @@ egress-guard scan --stdin --profile public-strict --strict-paths --format json <
 egress-guard scan --profile public-strict --deep docs/article.md
 ```
 
-### 3. Configuration
+### 4. Configuration
 
 - `~/.config/egress-guard/policy.toml` — non-secret policy (see `examples/policy.toml.example`).
-- `~/.config/egress-guard/pii-private.toml` (`chmod 600`) — personal emails, phones, addresses, names, and custom canaries (see `examples/pii-private.toml.example`).
+- `~/.config/egress-guard/pii-private.toml` (`chmod 600`) — personal emails, phones, addresses, advisory names, and custom canaries (see `examples/pii-private.toml.example`).
 - `~/.config/egress-guard/allow.toml` — operator-controlled fingerprinted exceptions managed via `egress-guard allow --repo ... --path ... --rule ... --fingerprint ...`.
+
+## Testing & Adversarial Suite
+
+```bash
+go test -race -v ./...
+# Zero-egress bwrap adversarial harness (requires bubblewrap + node)
+./scripts/redteam_harness.py
+```
 
 ## License
 
