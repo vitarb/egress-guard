@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+      - name: Install poppler-utils (pdftotext)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - name: Vet & Race Tests
+        run: |
+          go vet ./...
+          go test -race -v ./...
+      - name: Build Static Binary & Smoke Check
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o ./egress-guard ./cmd/egress-guard
+          ./egress-guard version
+          ./egress-guard doctor-check
+          ./egress-guard scan --profile public-strict --strict-paths .
