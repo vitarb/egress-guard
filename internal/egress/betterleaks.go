@@ -1,0 +1,152 @@
+package egress
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"sync"
+
+	blconfig "github.com/betterleaks/betterleaks/v2/config"
+	blreport "github.com/betterleaks/betterleaks/v2/report"
+	blscan "github.com/betterleaks/betterleaks/v2/scan"
+)
+
+// betterleaksEngine wraps Betterleaks v2.0.3 in strict detection-only mode.
+// No validator or analyzer is ever instantiated, so zero network calls can occur
+// regardless of inherited BETTERLEAKS_VALIDATE / BETTERLEAKS_ANALYZE env vars.
+type betterleaksEngine struct {
+	once    sync.Once
+	scanner *blscan.Scanner
+	err     error
+}
+
+var sharedBetterleaks betterleaksEngine
+
+func getBetterleaksScanner() (*blscan.Scanner, error) {
+	sharedBetterleaks.once.Do(func() {
+		cfg, err := blconfig.Default()
+		if err != nil {
+			sharedBetterleaks.err = fmt.Errorf("load betterleaks default config: %w", err)
+			return
+		}
+		// WithAllowSignatures() with no arguments disables inline gitleaks:allow / betterleaks:allow markers.
+		// Keep Match.Value unredacted strictly inside scanBetterleaks so placeholder filtering inspects the
+		// actual extracted secret value (never the post-redaction "REDACTED" string or unrelated comments),
+		// then discard raw values immediately and emit strictly redacted Finding structs.
+		s, err := blscan.New(
+			cfg,
+			blscan.WithAllowSignatures(),
+			blscan.WithMaxDecodeDepth(2),
+		)
+		if err != nil {
+			sharedBetterleaks.err = fmt.Errorf("init betterleaks scanner: %w", err)
+			return
+		}
+		sharedBetterleaks.scanner = s
+	})
+	return sharedBetterleaks.scanner, sharedBetterleaks.err
+}
+
+// placeholderSubstrings suppresses obvious documentation/test template secret values.
+// Checked ONLY against the extracted Match.Value (never Match.Line).
+var placeholderSubstrings = []string{
+	"example",
+	"placeholder",
+	"your_api_key",
+	"your-api-key",
+	"your_token",
+	"your-token",
+	"changeme",
+	"replace_me",
+	"dummy",
+	"redacted",
+	"000000000000",
+	"1234567890",
+	"xxxxxxxxxxxx",
+	"aaaaaaaaaaaa",
+}
+
+func isObviousPlaceholder(f blreport.Finding) bool {
+	val := strings.TrimSpace(f.Match.Value)
+	if val == "" {
+		return false
+	}
+	lowVal := strings.ToLower(val)
+
+	switch f.RuleID {
+	case "generic-api-key":
+		if strings.HasPrefix(lowVal, "${") || strings.HasPrefix(lowVal, "<") || strings.HasPrefix(lowVal, "$") {
+			return true
+		}
+		for _, p := range placeholderSubstrings {
+			if strings.Contains(lowVal, p) {
+				return true
+			}
+		}
+	case "generic-credential-uri":
+		// Extract the password component from Match.Value (or Full URI) before deciding placeholder status.
+		if u, err := url.Parse(val); err == nil && u.User != nil {
+			if pw, ok := u.User.Password(); ok && isPlaceholderPassword(pw) {
+				return true
+			}
+		}
+		if isPlaceholderPassword(val) {
+			return true
+		}
+		lowFull := strings.ToLower(f.Match.Full)
+		for _, benign := range []string{"postgres:postgres@", "user:pass@", "user:password@", "root:root@", ":${", ":<"} {
+			if strings.Contains(lowFull, benign) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scanBetterleaks runs Betterleaks detection-only scanning over text.
+func scanBetterleaks(text, location, commit string, profile Profile) ([]Finding, error) {
+	sc, err := getBetterleaksScanner()
+	if err != nil {
+		return nil, err
+	}
+	rawFindings := sc.ScanString(text)
+	if len(rawFindings) == 0 {
+		return nil, nil
+	}
+	out := make([]Finding, 0, len(rawFindings))
+	for _, rf := range rawFindings {
+		// Armored private keys are handled by our structural rule (which supports single-line Ed25519,
+		// JSON \n-escaped PEMs, and PGP blocks while avoiding regex/doc header false positives).
+		if rf.RuleID == "private-key" {
+			continue
+		}
+		if isObviousPlaceholder(rf) {
+			continue
+		}
+		fp := rf.Match.Fingerprint
+		if len(fp) > 16 {
+			fp = fp[:16]
+		}
+		if fp == "" {
+			fp = FingerprintValue("bl:"+rf.RuleID, rf.Match.Value)
+		}
+		desc := rf.Description
+		if desc == "" {
+			desc = "Credential detected by Betterleaks"
+		}
+		out = append(out, Finding{
+			RuleID:      "secret." + rf.RuleID,
+			Category:    "secret",
+			Description: desc,
+			Action:      ActionBlock,
+			Profile:     profile,
+			Location:    location,
+			Line:        rf.Location.StartLine,
+			Commit:      commit,
+			Fingerprint: fp,
+			Redacted:    "<REDACTED:SECRET>",
+			Source:      "betterleaks",
+		})
+	}
+	return out, nil
+}

@@ -1,0 +1,434 @@
+package egress
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// ScanOptions controls a single scan invocation.
+type ScanOptions struct {
+	Profile     Profile
+	RepoRoot    string
+	Deep        bool // Run optional CPU-only GLiNER2 advisory prose reviewer
+	StrictPaths bool // Also block AllowedInfraPaths (for social publishing)
+	TreatAsText bool // True for stdin, hooks, commit/tag messages (never skip on \x00)
+}
+
+// BatchItem represents one named text item in `--stdin-json` batch scans.
+type BatchItem struct {
+	Location string `json:"location"`
+	Text     string `json:"text"`
+}
+
+// Engine holds loaded configuration and executes deterministic + optional advisory scans.
+type Engine struct {
+	Cfg *Config
+}
+
+// NewEngine creates an Engine from Config.
+func NewEngine(cfg *Config) *Engine {
+	return &Engine{Cfg: cfg}
+}
+
+// ScanPathOnly checks sensitive filename policy for a path.
+func (e *Engine) ScanPathOnly(repoRoot, relPath, commit string, profile Profile) []Finding {
+	matched, ruleID, desc := IsSensitiveFilePath(relPath, e.Cfg.Policy.ExtraSensitiveFileGlobs)
+	if !matched {
+		return nil
+	}
+	fp := FingerprintValue(ruleID, filepath.ToSlash(filepath.Clean(relPath)))
+	if e.Cfg.IsAllowed(repoRoot, relPath, ruleID, fp) {
+		return nil
+	}
+	return []Finding{{
+		RuleID:      ruleID,
+		Category:    "sensitive-file",
+		Description: desc,
+		Action:      ActionBlock,
+		Profile:     profile,
+		Location:    relPath,
+		Commit:      commit,
+		Fingerprint: fp,
+		Redacted:    RedactToken("sensitive-file", relPath),
+		Source:      "rules",
+	}}
+}
+
+// ScanBytesDetailed scans a buffer and reports whether any finding was suppressed by IsAllowed
+// (used by Git blob cache to avoid cross-repo allowlist poisoning).
+func (e *Engine) ScanBytesDetailed(data []byte, repoRoot, relPath, commit string, opts ScanOptions) ([]Finding, bool, error) {
+	var all []Finding
+	if relPath != "" {
+		all = append(all, e.ScanPathOnly(repoRoot, relPath, commit, opts.Profile)...)
+	}
+	text, ok := PrepareScanText(data, opts.TreatAsText)
+	if !ok {
+		return all, false, nil
+	}
+
+	blFindings, err := scanBetterleaks(text, relPath, commit, opts.Profile)
+	if err != nil {
+		return nil, false, err
+	}
+	all = append(all, blFindings...)
+	all = append(all, scanHardRules(e.Cfg, text, relPath, commit, opts.Profile, opts.StrictPaths)...)
+
+	filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, all)
+	return filtered, suppressed, nil
+}
+
+// ScanBytes scans a single buffer (blob, file, prompt, tool result) with filename + deterministic rules.
+func (e *Engine) ScanBytes(data []byte, repoRoot, relPath, commit string, opts ScanOptions) ([]Finding, error) {
+	findings, _, err := e.ScanBytesDetailed(data, repoRoot, relPath, commit, opts)
+	return findings, err
+}
+
+func (e *Engine) filterAndDedupe(repoRoot, relPath string, in []Finding) ([]Finding, bool) {
+	if len(in) == 0 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]Finding, 0, len(in))
+	suppressed := false
+	for _, f := range in {
+		if e.Cfg.IsAllowed(repoRoot, relPath, f.RuleID, f.Fingerprint) {
+			suppressed = true
+			continue
+		}
+		key := fmt.Sprintf("%s|%s|%d|%s|%s", f.RuleID, f.Location, f.Line, f.Commit, f.Fingerprint)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, f)
+	}
+	return out, suppressed
+}
+
+// ScanTextWithAdvisory scans text deterministically and, if opts.Deep && profile == public-strict,
+// runs the optional CPU-only GLiNER2 prose reviewer in advisory mode.
+func (e *Engine) ScanTextWithAdvisory(ctx context.Context, text, repoRoot, location string, opts ScanOptions) (*ScanResult, error) {
+	opts.TreatAsText = true
+	res := &ScanResult{
+		Profile:  opts.Profile,
+		Warnings: append([]string(nil), e.Cfg.Warnings...),
+		Scanned:  1,
+	}
+	findings, err := e.ScanBytes([]byte(text), repoRoot, location, "", opts)
+	if err != nil {
+		res.Incomplete = true
+		res.Warnings = append(res.Warnings, fmt.Sprintf("scanner error: %v", err))
+		res.Finalize()
+		return res, err
+	}
+	res.Findings = append(res.Findings, findings...)
+
+	if opts.Deep && opts.Profile == ProfilePublicStrict {
+		adv, ran, warn := e.runGLiNERAdvisory(ctx, text, location)
+		res.AdvisoryRan = ran
+		if warn != "" {
+			res.Warnings = append(res.Warnings, warn)
+		}
+		res.Findings = append(res.Findings, adv...)
+	}
+	res.Finalize()
+	return res, nil
+}
+
+// ScanBatchWithAdvisory scans multiple named text items in one process (and one GLiNER2 model load).
+func (e *Engine) ScanBatchWithAdvisory(ctx context.Context, items []BatchItem, opts ScanOptions) (*ScanResult, error) {
+	opts.TreatAsText = true
+	res := &ScanResult{
+		Profile:  opts.Profile,
+		Warnings: append([]string(nil), e.Cfg.Warnings...),
+	}
+	deepChunks := make([]struct {
+		loc  string
+		text string
+	}, 0, len(items))
+
+	for _, it := range items {
+		res.Scanned++
+		findings, err := e.ScanBytes([]byte(it.Text), opts.RepoRoot, it.Location, "", opts)
+		if err != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("scanner error on %s: %v", it.Location, err))
+			continue
+		}
+		res.Findings = append(res.Findings, findings...)
+		if opts.Deep && opts.Profile == ProfilePublicStrict && len(it.Text) <= 512*1024 {
+			deepChunks = append(deepChunks, struct {
+				loc  string
+				text string
+			}{loc: it.Location, text: it.Text})
+		}
+	}
+
+	if opts.Deep && opts.Profile == ProfilePublicStrict && len(deepChunks) > 0 {
+		adv, ran, warn := e.runGLiNERBatch(ctx, deepChunks)
+		res.AdvisoryRan = ran
+		if warn != "" {
+			res.Warnings = append(res.Warnings, warn)
+		}
+		res.Findings = append(res.Findings, adv...)
+	}
+	res.Finalize()
+	return res, nil
+}
+
+// ScanPaths walks files/directories and scans each item.
+func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptions) (*ScanResult, error) {
+	res := &ScanResult{
+		Profile:  opts.Profile,
+		Warnings: append([]string(nil), e.Cfg.Warnings...),
+	}
+	var deepChunks []struct {
+		loc  string
+		text string
+	}
+
+	scanFile := func(fullPath string) {
+		rel := fullPath
+		if opts.RepoRoot != "" {
+			if r, err := filepath.Rel(opts.RepoRoot, fullPath); err == nil && !strings.HasPrefix(r, "..") {
+				rel = r
+			}
+		}
+		info, err := os.Lstat(fullPath)
+		if err != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("cannot stat %s: %v", rel, err))
+			return
+		}
+		res.Scanned++
+		if info.Mode()&os.ModeSymlink != 0 {
+			res.Findings = append(res.Findings, e.ScanPathOnly(opts.RepoRoot, rel, "", opts.Profile)...)
+			linkTarget, lerr := os.Readlink(fullPath)
+			if lerr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read symlink %s: %v", rel, lerr))
+				return
+			}
+			res.Findings = append(res.Findings, e.ScanPathOnly(opts.RepoRoot, linkTarget, "", opts.Profile)...)
+			resolvedTarget, rerr := filepath.EvalSymlinks(fullPath)
+			if rerr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("broken or unreadable symlink %s: %v", rel, rerr))
+				return
+			}
+			tInfo, serr := os.Stat(resolvedTarget)
+			if serr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("cannot stat symlink target %s: %v", rel, serr))
+				return
+			}
+			if tInfo.IsDir() {
+				return
+			}
+			if tInfo.Size() > 16*1024*1024 {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("skipped large symlink target (>16 MiB): %s", rel))
+				return
+			}
+			data, derr := os.ReadFile(resolvedTarget)
+			if derr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read symlink target %s: %v", rel, derr))
+				return
+			}
+			findings, ferr := e.ScanBytes(data, opts.RepoRoot, rel, "", opts)
+			if ferr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("scan error on symlink target %s: %v", rel, ferr))
+				return
+			}
+			res.Findings = append(res.Findings, findings...)
+			return
+		}
+		// Mark very large files (> 16 MiB) explicitly incomplete while still checking filename policy.
+		if info.Size() > 16*1024*1024 {
+			res.Findings = append(res.Findings, e.ScanPathOnly(opts.RepoRoot, rel, "", opts.Profile)...)
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped large file (>16 MiB) content scan: %s", rel))
+			return
+		}
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read %s: %v", rel, err))
+			return
+		}
+		findings, err := e.ScanBytes(data, opts.RepoRoot, rel, "", opts)
+		if err != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("scan error on %s: %v", rel, err))
+			return
+		}
+		res.Findings = append(res.Findings, findings...)
+		if opts.Deep && opts.Profile == ProfilePublicStrict && len(data) <= 512*1024 {
+			if text, ok := PrepareScanText(data, false); ok {
+				deepChunks = append(deepChunks, struct {
+					loc  string
+					text string
+				}{loc: rel, text: text})
+			}
+		}
+	}
+
+	for _, t := range targets {
+		info, err := os.Stat(t)
+		if err != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("missing target %s: %v", t, err))
+			continue
+		}
+		if !info.IsDir() {
+			scanFile(t)
+			continue
+		}
+		_ = filepath.WalkDir(t, func(p string, d fs.DirEntry, werr error) error {
+			if werr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("walk error %s: %v", p, werr))
+				return nil
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if name == ".git" || name == "node_modules" || name == "__pycache__" || name == ".venv" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			scanFile(p)
+			return nil
+		})
+	}
+
+	if opts.Deep && opts.Profile == ProfilePublicStrict && len(deepChunks) > 0 {
+		adv, ran, warn := e.runGLiNERBatch(ctx, deepChunks)
+		res.AdvisoryRan = ran
+		if warn != "" {
+			res.Warnings = append(res.Warnings, warn)
+		}
+		res.Findings = append(res.Findings, adv...)
+	}
+
+	res.Finalize()
+	return res, nil
+}
+
+type glinerRequest struct {
+	Items []struct {
+		Location string `json:"location"`
+		Text     string `json:"text"`
+	} `json:"items"`
+}
+
+type glinerResponse struct {
+	Findings []struct {
+		Label       string  `json:"label"`
+		Score       float64 `json:"score"`
+		Location    string  `json:"location"`
+		Line        int     `json:"line"`
+		Fingerprint string  `json:"fingerprint"`
+		Length      int     `json:"length"`
+	} `json:"findings"`
+	Error string `json:"error,omitempty"`
+}
+
+func (e *Engine) runGLiNERAdvisory(ctx context.Context, text, location string) ([]Finding, bool, string) {
+	return e.runGLiNERBatch(ctx, []struct {
+		loc  string
+		text string
+	}{{loc: location, text: text}})
+}
+
+func (e *Engine) runGLiNERBatch(ctx context.Context, items []struct {
+	loc  string
+	text string
+}) ([]Finding, bool, string) {
+	py := strings.TrimSpace(e.Cfg.Policy.GLiNERPython)
+	script := strings.TrimSpace(e.Cfg.Policy.GLiNERScript)
+	model := strings.TrimSpace(e.Cfg.Policy.GLiNERModel)
+	if py == "" || script == "" || model == "" {
+		return nil, false, "advisory GLiNER2 reviewer not configured in policy.toml (skipped)"
+	}
+	if _, err := os.Stat(py); err != nil {
+		return nil, false, fmt.Sprintf("advisory GLiNER2 python missing at %s (skipped)", py)
+	}
+	if _, err := os.Stat(script); err != nil {
+		return nil, false, fmt.Sprintf("advisory GLiNER2 script missing at %s (skipped)", script)
+	}
+	if _, err := os.Stat(model); err != nil {
+		return nil, false, fmt.Sprintf("advisory GLiNER2 model missing at %s (skipped)", model)
+	}
+
+	req := glinerRequest{}
+	for _, it := range items {
+		req.Items = append(req.Items, struct {
+			Location string `json:"location"`
+			Text     string `json:"text"`
+		}{Location: it.loc, Text: it.text})
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, false, fmt.Sprintf("marshal gliner request: %v", err)
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, py, script, "--model", model, "--stdin-json")
+	cmd.Env = append(os.Environ(),
+		"CUDA_VISIBLE_DEVICES=",
+		"HF_HUB_OFFLINE=1",
+		"TRANSFORMERS_OFFLINE=1",
+		"TOKENIZERS_PARALLELISM=false",
+		"OMP_NUM_THREADS=4",
+	)
+	cmd.Stdin = bytes.NewReader(payload)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		return nil, false, fmt.Sprintf("advisory GLiNER2 failed (%v): %s", err, msg)
+	}
+
+	var resp glinerResponse
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+		return nil, false, fmt.Sprintf("parse advisory GLiNER2 JSON: %v", err)
+	}
+	if resp.Error != "" {
+		return nil, false, fmt.Sprintf("advisory GLiNER2 error: %s", resp.Error)
+	}
+
+	out := make([]Finding, 0, len(resp.Findings))
+	for _, gf := range resp.Findings {
+		out = append(out, Finding{
+			RuleID:      "advisory.gliner2." + gf.Label,
+			Category:    "pii-advisory",
+			Description: fmt.Sprintf("Advisory GLiNER2 prose PII candidate (%s, score=%.2f)", gf.Label, gf.Score),
+			Action:      ActionReview,
+			Profile:     ProfilePublicStrict,
+			Location:    gf.Location,
+			Line:        gf.Line,
+			Fingerprint: gf.Fingerprint,
+			Redacted:    fmt.Sprintf("<ADVISORY:%s:%dB>", strings.ToUpper(gf.Label), gf.Length),
+			Advisory:    true,
+			Source:      "gliner2",
+		})
+	}
+	return out, true, ""
+}

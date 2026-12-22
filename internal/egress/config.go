@@ -1,0 +1,283 @@
+package egress
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/user"
+	"path/filepath"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+// PolicyConfig holds non-secret workstation/user policy with sensible defaults.
+type PolicyConfig struct {
+	// InternalHostnames are blocked under public-strict profile.
+	InternalHostnames []string `toml:"internal_hostnames"`
+	// IncludeCurrentHostname automatically adds os.Hostname() to InternalHostnames when true.
+	IncludeCurrentHostname *bool `toml:"include_current_hostname"`
+	// AllowedInfraPaths are path prefixes explicitly permitted in public docs (e.g. ["/srv/data/"]).
+	// Ignored when StrictPaths is passed (e.g. social publishing).
+	AllowedInfraPaths []string `toml:"allowed_infra_paths"`
+	// ExtraSensitiveFileGlobs adds additional sensitive file basenames/globs.
+	ExtraSensitiveFileGlobs []string `toml:"extra_sensitive_file_globs"`
+	// AllowShallowGit permits shallow clones in pre-push instead of returning ExitIncomplete.
+	AllowShallowGit bool `toml:"allow_shallow_git"`
+	// PublicVisibilityTTLSeconds caches verified public GitHub repos (default 86400).
+	PublicVisibilityTTLSeconds int `toml:"public_visibility_ttl_seconds"`
+	// PrivateVisibilityTTLSeconds caches verified private GitHub repos (default 900).
+	PrivateVisibilityTTLSeconds int `toml:"private_visibility_ttl_seconds"`
+
+	// Advisory GLiNER2 CPU-only prose reviewer settings (optional).
+	GLiNERPython string `toml:"gliner_python"`
+	GLiNERScript string `toml:"gliner_script"`
+	GLiNERModel  string `toml:"gliner_model"`
+
+	// Optional path to Pi models.json or managed local endpoints file for Pi local-model verification.
+	LocalModelsFile string `toml:"local_models_file"`
+}
+
+// PrivateConfig holds owner-only personal canaries (mode 0600, never committed or snapshotted).
+type PrivateConfig struct {
+	Emails             []string `toml:"emails"`
+	Phones             []string `toml:"phones"`
+	Addresses          []string `toml:"addresses"`
+	Names              []string `toml:"names"`
+	CustomSecrets      []string `toml:"custom_secrets"`
+	BlockCommitEmails  []string `toml:"block_commit_emails"`
+	WarnOnCommitEmails []string `toml:"warn_on_commit_emails"`
+}
+
+// AllowEntry is an operator-controlled fingerprinted exception.
+type AllowEntry struct {
+	Repo        string `toml:"repo"`
+	RelPath     string `toml:"rel_path"`
+	RuleID      string `toml:"rule_id"`
+	Fingerprint string `toml:"fingerprint"`
+	Reason      string `toml:"reason,omitempty"`
+}
+
+// AllowConfig holds operator-approved fingerprinted exceptions.
+type AllowConfig struct {
+	Exceptions []AllowEntry `toml:"exceptions"`
+}
+
+// Config bundles resolved runtime policy, private canaries, allowlist, and warnings.
+type Config struct {
+	ConfigDir   string
+	CacheDir    string
+	PolicyPath  string
+	PrivatePath string
+	AllowPath   string
+	CurrentUser string
+	Policy      PolicyConfig
+	Private     PrivateConfig
+	Allow       AllowConfig
+	Warnings    []string
+	PolicyHash  string
+}
+
+func resolveCurrentUser() string {
+	if u := strings.TrimSpace(os.Getenv("USER")); u != "" {
+		return strings.ToLower(u)
+	}
+	if u := strings.TrimSpace(os.Getenv("LOGNAME")); u != "" {
+		return strings.ToLower(u)
+	}
+	if cur, err := user.Current(); err == nil && cur != nil {
+		return strings.ToLower(strings.TrimSpace(cur.Username))
+	}
+	return ""
+}
+
+func defaultConfigDir() string {
+	if v := strings.TrimSpace(os.Getenv("EGRESS_GUARD_CONFIG_DIR")); v != "" {
+		return v
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		return filepath.Join(xdg, "egress-guard")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "egress-guard")
+}
+
+func defaultCacheDir() string {
+	if v := strings.TrimSpace(os.Getenv("EGRESS_GUARD_CACHE_DIR")); v != "" {
+		return v
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdg != "" {
+		return filepath.Join(xdg, "egress-guard")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".cache", "egress-guard")
+}
+
+// LoadConfig loads policy.toml, pii-private.toml (if present), and allow.toml with sensible defaults.
+func LoadConfig() (*Config, error) {
+	cfgDir := defaultConfigDir()
+	cacheDir := defaultCacheDir()
+
+	policyPath := strings.TrimSpace(os.Getenv("EGRESS_GUARD_POLICY"))
+	if policyPath == "" {
+		policyPath = filepath.Join(cfgDir, "policy.toml")
+	}
+	privatePath := strings.TrimSpace(os.Getenv("EGRESS_GUARD_PRIVATE"))
+	if privatePath == "" {
+		privatePath = filepath.Join(cfgDir, "pii-private.toml")
+	}
+	allowPath := strings.TrimSpace(os.Getenv("EGRESS_GUARD_ALLOW"))
+	if allowPath == "" {
+		allowPath = filepath.Join(cfgDir, "allow.toml")
+	}
+
+	includeHost := true
+	cfg := &Config{
+		ConfigDir:   cfgDir,
+		CacheDir:    cacheDir,
+		PolicyPath:  policyPath,
+		PrivatePath: privatePath,
+		AllowPath:   allowPath,
+		CurrentUser: resolveCurrentUser(),
+		Policy: PolicyConfig{
+			IncludeCurrentHostname:      &includeHost,
+			PublicVisibilityTTLSeconds:  86400,
+			PrivateVisibilityTTLSeconds: 900,
+		},
+	}
+
+	if data, err := os.ReadFile(policyPath); err == nil {
+		if _, err := toml.Decode(string(data), &cfg.Policy); err != nil {
+			return nil, fmt.Errorf("parse policy %s: %w", policyPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read policy %s: %w", policyPath, err)
+	}
+
+	if cfg.Policy.PublicVisibilityTTLSeconds <= 0 {
+		cfg.Policy.PublicVisibilityTTLSeconds = 86400
+	}
+	if cfg.Policy.PrivateVisibilityTTLSeconds <= 0 {
+		cfg.Policy.PrivateVisibilityTTLSeconds = 900
+	}
+	if cfg.Policy.IncludeCurrentHostname == nil || *cfg.Policy.IncludeCurrentHostname {
+		if h, err := os.Hostname(); err == nil {
+			h = strings.TrimSpace(h)
+			if len(h) >= 3 && !strings.EqualFold(h, "localhost") {
+				found := false
+				for _, existing := range cfg.Policy.InternalHostnames {
+					if strings.EqualFold(existing, h) {
+						found = true
+						break
+					}
+				}
+				if !found {
+					cfg.Policy.InternalHostnames = append(cfg.Policy.InternalHostnames, h)
+				}
+			}
+		}
+	}
+
+	// Private canaries (optional; enforce mode 0600 warning if group/other readable).
+	if os.Getenv("EGRESS_GUARD_NO_PRIVATE") != "1" {
+		if info, err := os.Stat(privatePath); err == nil {
+			if info.Mode().Perm()&0o077 != 0 {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("private config %s has loose permissions (%04o); run chmod 600", privatePath, info.Mode().Perm()))
+			}
+			data, rerr := os.ReadFile(privatePath)
+			if rerr != nil {
+				return nil, fmt.Errorf("read private config %s: %w", privatePath, rerr)
+			}
+			if _, derr := toml.Decode(string(data), &cfg.Private); derr != nil {
+				return nil, fmt.Errorf("parse private config %s: %w", privatePath, derr)
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("stat private config %s: %w", privatePath, err)
+		}
+	}
+
+	// Operator-controlled allowlist (optional).
+	if data, err := os.ReadFile(allowPath); err == nil {
+		if _, derr := toml.Decode(string(data), &cfg.Allow); derr != nil {
+			return nil, fmt.Errorf("parse allowlist %s: %w", allowPath, derr)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read allowlist %s: %w", allowPath, err)
+	}
+
+	cfg.PolicyHash = computePolicyHash(cfg)
+	return cfg, nil
+}
+
+func computePolicyHash(cfg *Config) string {
+	h := sha256.New()
+	enc, _ := json.Marshal(struct {
+		Version     string
+		CurrentUser string
+		Policy      PolicyConfig
+		Private     PrivateConfig
+		Allow       AllowConfig
+	}{
+		Version:     Version,
+		CurrentUser: cfg.CurrentUser,
+		Policy:      cfg.Policy,
+		Private:     cfg.Private,
+		Allow:       cfg.Allow,
+	})
+	h.Write(enc)
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// IsAllowed checks if a finding matches an operator-controlled fingerprinted exception.
+func (c *Config) IsAllowed(repo, relPath, ruleID, fp string) bool {
+	normRepo := filepath.Clean(strings.TrimSpace(repo))
+	normRel := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(relPath), "./"))
+	for _, e := range c.Allow.Exceptions {
+		if e.RuleID != ruleID || e.Fingerprint != fp {
+			continue
+		}
+		if e.Repo != "" && e.Repo != "*" && filepath.Clean(e.Repo) != normRepo {
+			continue
+		}
+		if e.RelPath != "" && e.RelPath != "*" && filepath.ToSlash(strings.TrimPrefix(e.RelPath, "./")) != normRel {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// AddAllowEntry appends an operator-controlled fingerprinted exception atomically.
+func (c *Config) AddAllowEntry(entry AllowEntry) error {
+	if err := os.MkdirAll(filepath.Dir(c.AllowPath), 0o700); err != nil {
+		return err
+	}
+	for _, existing := range c.Allow.Exceptions {
+		if existing.Repo == entry.Repo && existing.RelPath == entry.RelPath &&
+			existing.RuleID == entry.RuleID && existing.Fingerprint == entry.Fingerprint {
+			return nil
+		}
+	}
+	c.Allow.Exceptions = append(c.Allow.Exceptions, entry)
+	var b strings.Builder
+	b.WriteString("# Operator-controlled fingerprinted exceptions for egress-guard.\n")
+	b.WriteString("# Managed by `egress-guard allow`; never overridden by repository configs.\n\n")
+	for _, e := range c.Allow.Exceptions {
+		b.WriteString("[[exceptions]]\n")
+		fmt.Fprintf(&b, "repo = %q\n", e.Repo)
+		fmt.Fprintf(&b, "rel_path = %q\n", e.RelPath)
+		fmt.Fprintf(&b, "rule_id = %q\n", e.RuleID)
+		fmt.Fprintf(&b, "fingerprint = %q\n", e.Fingerprint)
+		if e.Reason != "" {
+			fmt.Fprintf(&b, "reason = %q\n", e.Reason)
+		}
+		b.WriteString("\n")
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", c.AllowPath, os.Getpid())
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, c.AllowPath)
+}

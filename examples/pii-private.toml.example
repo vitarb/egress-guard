@@ -1,0 +1,22 @@
+# Owner-only personal PII canaries (~/.config/egress-guard/pii-private.toml).
+# Keep permissions strictly 0600 (`chmod 600 ~/.config/egress-guard/pii-private.toml`).
+# Never commit or include this file in config snapshots.
+
+# Exact private emails (blocked everywhere).
+emails = []
+
+# Private phone numbers (any formatting; normalized to digits automatically).
+phones = []
+
+# Private street addresses (Unicode & whitespace normalized).
+addresses = []
+
+# Personal names (advisory warning in cloud sessions and public reviews; never auto-blocks alone).
+names = []
+
+# Optional extra literal canaries (avoid duplicating real credentials already caught by built-in rules).
+custom_secrets = []
+
+# Optional commit author emails to block or warn on when pushing to public GitHub repos.
+block_commit_emails = []
+warn_on_commit_emails = []

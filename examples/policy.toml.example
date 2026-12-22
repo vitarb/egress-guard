@@ -1,0 +1,23 @@
+# Non-secret policy for egress-guard (~/.config/egress-guard/policy.toml).
+# Safe defaults work out of the box even without this file.
+
+# Internal hostnames blocked under `public-strict` (Git public pushes, social copy).
+internal_hostnames = []
+
+# Automatically include the machine's current hostname under `public-strict`.
+include_current_hostname = true
+
+# Local infrastructure path prefixes allowed in normal repo docs (still blocked under `--strict-paths`).
+allowed_infra_paths = []
+
+# Additional sensitive file basenames or globs to block everywhere.
+extra_sensitive_file_globs = []
+
+# Remote visibility cache TTLs (seconds). Unknown/offline repos fail safe to `public-strict`.
+public_visibility_ttl_seconds = 86400
+private_visibility_ttl_seconds = 900
+
+# Optional offline CPU-only GLiNER2-PII prose reviewer (used only on `--deep` public reviews).
+# gliner_python = "/path/to/cpu-venv/bin/python"
+# gliner_script = "/path/to/egress-guard/python/egress_pii.py"
+# gliner_model = "/path/to/gliner2-privacy-filter-PII-multi"
