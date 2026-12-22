@@ -3,9 +3,9 @@
 [![CI](https://github.com/vitarb/egress-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/vitarb/egress-guard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Zero-network local egress firewall for coding agents, Git hooks, and CLI pipelines.**
+**Offline local egress firewall for coding agents, Git hooks, and CLI pipelines.**
 
-Stops API keys, credentials, private PII, and sensitive documents from leaving your machine before cloud models or Git remotes ever see them. Ships as one static Go binary (`CGO_ENABLED=0`, ~2 ms clean path guard, zero outbound HTTP).
+Stops API keys, credentials, private PII, and sensitive documents from leaving your machine before cloud models or Git remotes ever see them. Ships as one static Go binary (`CGO_ENABLED=0`, ~2 ms clean path guard, zero network during scanning; `pre-push` optionally uses `gh` once per uncached GitHub remote to detect private repos and fails safe to `public-strict` offline).
 
 ![egress-guard live demo](docs/demo.png)
 
@@ -46,11 +46,29 @@ egress-guard doctor-check
 
 ## What It Catches
 
-- **Credentials & keys:** 250+ Betterleaks v2 detectors (detection-only, zero network), armored RSA/EC/Ed25519/PGP private keys, DB/broker URIs with passwords (including `@`), and protected credential files (`.env`, `~/.ssh/id_*`, `~/.aws/*`, `~/.kube/config`, `~/.docker/config.json`, `.netrc`, `/proc/*/environ`).
-- **PII & financial identifiers:** Luhn-validated payment cards, contextual US SSNs, ISO-13616 IBANs, Tailscale DNS/IPv4/IPv6, Unicode whole-word `banned_words`, owner-only `pii-private.toml` canaries, and checksum-verified wallet/keypair detectors (BIP-32/SLIP-132 `xprv`/`xpub`, WIF, Bech32/Base58Check addresses, BIP-39 mnemonics, Ed25519 keypairs).
-- **Shell tricks & evasion:** POSIX shell AST (`mvdan.cc/sh/v3`) catches `cat $(echo .env)`, `cat .e{n,}v`, `cat .e''nv`, `cat .en?`, `env`/`printenv`/`export -p`, and inline `python3 -c "open('.env')"`, plus NUL-byte, UTF-16, and zero-width Unicode smuggling.
-- **Archives & documents:** Bounded in-memory scanning (`16 MiB` / `256` members / depth `2`) of ZIP, Office XML (`DOCX`/`XLSX`/`PPTX`/`ODT` with split-run reconstruction), GZIP, `.tar.gz`/`.tar`, and PDFs via `pdftotext` — with honest `Incomplete` reporting on encrypted or image-only PDFs.
+### Content Inspected
 
+| Content | What Gets Inspected |
+|---|---|
+| **Plain text & code** | Prompts, tool inputs/outputs, source files, logs, JSON, stdin (including UTF-16, NUL-byte, and zero-width Unicode evasion) |
+| **File paths** | Credential files, SSH/PGP keys, cloud/DB configs, `.env*`, `/proc/*/environ` |
+| **Shell commands** | POSIX shell AST (`mvdan.cc/sh/v3`): sensitive reads, env dumps, nested `sh -c`/`eval`, pipes to `xargs`, substitutions, globs, inline scripts |
+| **Archives** | ZIP, JAR, TAR, GZIP, `.tar.gz` — member paths and recursively extracted contents |
+| **Office documents** | DOCX, XLSX, PPTX, ODT, ODS, ODP — XML text runs (split-run safe), attributes, and `.rels` links |
+| **PDFs** | Extractable text via local `pdftotext` |
+| **Git objects** | Staged files, commit messages, author/committer/tagger identities, pushed ref names, and full reachable history |
+
+### Sensitive Data Detected
+
+| Category | Checks |
+|---|---|
+| **Credentials & keys** | 250+ Betterleaks v2 detectors, armored RSA/EC/Ed25519/PGP private keys, DB/broker URIs with passwords |
+| **Personal & financial** | Luhn-validated payment cards, contextual US SSNs, checksum-validated IBANs |
+| **Private canaries** | Owner-only `pii-private.toml`: emails, phones, normalized street addresses, names, custom secrets, Unicode whole-word `banned_words` |
+| **Wallets & keypairs** | Checksum-verified BIP-39 mnemonics, BIP-32/SLIP-132 extended keys, WIF, Bech32/Base58Check Bitcoin addresses, EVM private keys, Ed25519 keypairs |
+| **Infrastructure** | Tailscale DNS/IPv4/IPv6, configured internal hostnames, local home/workstation paths |
+
+Archive limits: **16 MiB expanded · 4 MiB per entry · 256 members · depth 2**. Encrypted or image-only PDFs and exceeded limits report `Incomplete`.  
 Diagnostics never echo raw secret bytes. Exit codes: `0` clean, `10` blocked, `20` incomplete scan / error.
 
 ---
