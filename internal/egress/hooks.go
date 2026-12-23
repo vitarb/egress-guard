@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -384,9 +385,11 @@ func isEditStyleTool(toolName string) bool {
 	return false
 }
 
+const hookInspectTimeout = 3500 * time.Millisecond
+
 func isReadStyleTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "read_file", "read", "view_file", "view_file_outline", "view_code_item", "get_file":
+	case "read_file", "read", "view_file", "view_file_outline", "view_code_item", "get_file", "view_image":
 		return true
 	}
 	return false
@@ -400,62 +403,95 @@ func isContainerReadingCmd(cmdBase string) bool {
 	return false
 }
 
-// inspectContainerFile runs a bounded container/document content scan during PreToolUse
-// when a read tool or shell command targets a PDF, ZIP, Office XML, gzip, or tar file.
-func (e *Engine) inspectContainerFile(cwd, resolved string, checkMagic bool, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
-	if !isContainerFileExt(resolved) && !checkMagic {
+// inspectContainerOrMediaFile runs a bounded container, document, or image inspection during PreToolUse.
+// Go owns all file access: resolves canonical target via EvalSymlinks (preventing workspace->Downloads
+// symlink escapes), verifies regular file and 16 MiB cap on the opened fd, and propagates the single
+// hook-level deadline ctx.
+func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, resolved string, checkMagic bool, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
+	isContExt := isContainerFileExt(resolved)
+	isImgExt := isImageFileExt(resolved)
+	if !isContExt && !isImgExt && !checkMagic {
 		return
 	}
 	diskPath := expandUserPath(resolved)
-	info, err := os.Stat(diskPath)
+	// Resolve canonical path so symlinks out of workspace into ~/Downloads are subject to sensitive_media_dirs.
+	canonicalPath := diskPath
+	if evalPath, err := filepath.EvalSymlinks(diskPath); err == nil {
+		canonicalPath = evalPath
+	}
+	// Re-check path policy against canonical target in case a benignly named symlink targets a credential file.
+	if canonicalPath != diskPath {
+		if pf := e.ScanPathOnly(cwd, canonicalPath, "", ProfileCloudSession); len(pf) > 0 {
+			*blocked = append(*blocked, pf...)
+			return
+		}
+	}
+
+	f, err := os.Open(canonicalPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
 	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
 		return
 	}
-	if !isContainerFileExt(resolved) {
-		f, oerr := os.Open(diskPath)
-		if oerr != nil {
-			return
-		}
-		var head [512]byte
-		n, _ := f.Read(head[:])
-		_ = f.Close()
-		if detectContainerKind(head[:n]) == "" {
-			return
-		}
+
+	var head [512]byte
+	n, _ := f.Read(head[:])
+	contKind := detectContainerKind(head[:n])
+	imgKind := detectImageKind(head[:n])
+	if !isContExt && !isImgExt && contKind == "" && imgKind == "" {
+		return
 	}
+	if _, serr := f.Seek(0, 0); serr != nil {
+		return
+	}
+
+	inSensitiveDir := e.isCanonicalInSensitiveMediaDir(canonicalPath)
 	if info.Size() > maxContainerExpandedSize {
 		*incomplete = true
-		*incompleteReason = "Blocked by egress-guard: document/archive exceeds 16 MiB pre-read inspection cap."
+		*incompleteReason = "Blocked by egress-guard: document/media file exceeds 16 MiB pre-read inspection cap."
 		return
 	}
-	data, rerr := os.ReadFile(diskPath)
-	if rerr != nil {
+	data, rerr := io.ReadAll(io.LimitReader(f, maxContainerExpandedSize+1))
+	if rerr != nil || int64(len(data)) > maxContainerExpandedSize {
 		*incomplete = true
-		*incompleteReason = "Blocked by egress-guard: unreadable document/archive during pre-read inspection."
+		*incompleteReason = "Blocked by egress-guard: unreadable or oversized document/media file during pre-read inspection."
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+
+	if ctx.Err() != nil {
+		*incomplete = true
+		*incompleteReason = "Incomplete document/media inspection: hook deadline exceeded."
+		return
+	}
+
 	cres, serr := e.ScanContent(ctx, data, cwd, resolved, "", ScanOptions{
-		Profile:  ProfileCloudSession,
-		RepoRoot: cwd,
+		Profile:       ProfileCloudSession,
+		RepoRoot:      cwd,
+		ScanMedia:     true,
+		RequireMedia:  inSensitiveDir,
+		MediaImageCap: 6,
+		OCRPDFPages:   0,
+		MediaDedup:    dedup,
 	})
 	if serr != nil {
 		*incomplete = true
-		*incompleteReason = "Blocked by egress-guard: document inspection failed."
+		*incompleteReason = "Blocked by egress-guard: document/media inspection failed."
 		return
 	}
-	for _, f := range cres.Findings {
-		if f.Action == ActionBlock && !f.Advisory {
-			*blocked = append(*blocked, f)
+	for _, x := range cres.Findings {
+		if x.Action == ActionBlock && !x.Advisory {
+			*blocked = append(*blocked, x)
 		}
 	}
 	if cres.Incomplete {
 		*incomplete = true
 		if len(cres.Warnings) > 0 {
-			*incompleteReason = "Incomplete document inspection: " + cres.Warnings[0]
+			*incompleteReason = "Incomplete document/media inspection: " + cres.Warnings[0]
 		} else {
-			*incompleteReason = "Incomplete document inspection; explicit confirmation required."
+			*incompleteReason = "Incomplete document/media inspection; explicit confirmation required."
 		}
 	}
 }
@@ -638,11 +674,11 @@ func isMessageOnlyFlag(cmdBase, prevFlag string) bool {
 // inspectShellCommand parses a shell command using mvdan.cc/sh/v3/syntax so actual command names,
 // unquoted file arguments, brace expansions, command substitutions, redirects, and inline scripts
 // are checked accurately without false positives on heredoc bodies, commit messages, or URLs.
-func (e *Engine) inspectShellCommand(cwd, cmdLine string, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
-	e.inspectShellCommandDepth(cwd, cmdLine, 0, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+func (e *Engine) inspectShellCommand(ctx context.Context, cwd, cmdLine string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
+	e.inspectShellCommandDepth(ctx, cwd, cmdLine, 0, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
 }
 
-func (e *Engine) inspectShellCommandDepth(cwd, cmdLine string, depth int, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
+func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine string, depth int, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
 	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
 		return
 	}
@@ -704,7 +740,7 @@ func (e *Engine) inspectShellCommandDepth(cwd, cmdLine string, depth int, blocke
 				return
 			}
 			if checkContainers {
-				e.inspectContainerFile(cwd, resolved, true, blocked, incomplete, incompleteReason)
+				e.inspectContainerOrMediaFile(ctx, cwd, resolved, true, dedup, blocked, incomplete, incompleteReason)
 			}
 			if reAmbiguousConfigAccess.MatchString(resolved) {
 				*ambiguous = true
@@ -862,13 +898,13 @@ func (e *Engine) inspectShellCommandDepth(cwd, cmdLine string, depth int, blocke
 
 			// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
 			if cmdBase == "eval" && len(args) > 0 {
-				e.inspectShellCommandDepth(cwd, strings.Join(args, " "), depth+1, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+				e.inspectShellCommandDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
 				return true
 			}
 			if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
 				for i := 0; i < len(args); i++ {
 					if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
-						e.inspectShellCommandDepth(cwd, args[i+1], depth+1, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+						e.inspectShellCommandDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
 					}
 				}
 			}
@@ -935,6 +971,71 @@ func (e *Engine) inspectShellCommandDepth(cwd, cmdLine string, depth int, blocke
 				}
 			}
 
+			// Inspect explicit curl file-upload flags (-F file=@path, -T path, --data-binary @path).
+			if cmdBase == "curl" {
+				for i := 0; i < len(args); i++ {
+					a := args[i]
+					switch a {
+					case "-T", "--upload-file":
+						if i+1 < len(args) {
+							checkFileArg(args[i+1], true)
+							i++
+						}
+					case "-F", "--form", "--form-string", "-d", "--data", "--data-binary", "--data-raw", "--data-urlencode":
+						if i+1 < len(args) {
+							val := args[i+1]
+							if idx := strings.Index(val, "=@"); idx >= 0 {
+								fpart := val[idx+2:]
+								if semi := strings.IndexByte(fpart, ';'); semi >= 0 {
+									fpart = fpart[:semi]
+								}
+								checkFileArg(fpart, true)
+							} else if strings.HasPrefix(val, "@") && len(val) > 1 {
+								checkFileArg(val[1:], true)
+							}
+							i++
+						}
+					default:
+						if strings.HasPrefix(a, "-F") && strings.Contains(a, "=@") {
+							fpart := a[strings.Index(a, "=@")+2:]
+							if semi := strings.IndexByte(fpart, ';'); semi >= 0 {
+								fpart = fpart[:semi]
+							}
+							checkFileArg(fpart, true)
+						} else if strings.HasPrefix(a, "-d@") && len(a) > 3 {
+							checkFileArg(a[3:], true)
+						} else if strings.HasPrefix(a, "-T") && len(a) > 2 {
+							checkFileArg(a[2:], true)
+						}
+					}
+				}
+				return true
+			}
+
+			// Inspect local source files passed to scp/rsync uploads.
+			if cmdBase == "scp" || cmdBase == "rsync" {
+				var posArgs []string
+				for i := 0; i < len(args); i++ {
+					a := args[i]
+					if strings.HasPrefix(a, "-") {
+						if a == "-i" || a == "-P" || a == "-F" || a == "-o" || a == "-e" {
+							i++
+						}
+						continue
+					}
+					posArgs = append(posArgs, a)
+				}
+				// All non-remote source operands before destination.
+				if len(posArgs) >= 2 {
+					for _, src := range posArgs[:len(posArgs)-1] {
+						if !strings.Contains(src, ":") {
+							checkFileArg(src, true)
+						}
+					}
+				}
+				return true
+			}
+
 			if cmdBase == "echo" || cmdBase == "printf" {
 				return true
 			}
@@ -962,9 +1063,15 @@ func (e *Engine) inspectShellCommandDepth(cwd, cmdLine string, depth int, blocke
 }
 
 // inspectToolInvocation checks a tool call's arguments (paths, shell commands, written content,
-// and pre-read document/archive contents).
+// and pre-read document/archive/media contents) under a single shared hook-level deadline.
 // Returns (decision: "allow"|"deny"|"incomplete"|"force_ask", reason, findings).
 func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any) (string, string, []Finding) {
+	ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
+	defer cancel()
+	return e.inspectToolInvocationWithContext(ctx, cwd, toolName, args, newMediaDedupCache())
+}
+
+func (e *Engine) inspectToolInvocationWithContext(ctx context.Context, cwd, toolName string, args map[string]any, dedup *mediaDedupCache) (string, string, []Finding) {
 	var blocked []Finding
 	incomplete := false
 	incompleteReason := ""
@@ -992,7 +1099,7 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 			return
 		}
 		if readTool {
-			e.inspectContainerFile(cwd, resolved, false, &blocked, &incomplete, &incompleteReason)
+			e.inspectContainerOrMediaFile(ctx, cwd, resolved, false, dedup, &blocked, &incomplete, &incompleteReason)
 		}
 		if reAmbiguousConfigAccess.MatchString(resolved) {
 			ambiguous = true
@@ -1029,7 +1136,7 @@ func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any
 			if pathKeys[lk] {
 				checkPath(v)
 			} else if cmdKeys[lk] {
-				e.inspectShellCommand(cwd, v, &blocked, &incomplete, &incompleteReason, &ambiguous, &ambiguousReason)
+				e.inspectShellCommand(ctx, cwd, v, dedup, &blocked, &incomplete, &incompleteReason, &ambiguous, &ambiguousReason)
 			} else if contentKeys[lk] {
 				if f, err := e.ScanBytes([]byte(v), cwd, "tool-arg:"+key, "", ScanOptions{
 					Profile:     ProfileCloudSession,

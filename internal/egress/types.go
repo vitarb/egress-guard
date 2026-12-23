@@ -1,7 +1,7 @@
 package egress
 
 // Version identifies this scanner build for scan-cache invalidation.
-const Version = "0.2.1"
+const Version = "0.3.0"
 
 // Exit codes distinguish clean, blocked, and incomplete/error outcomes visibly.
 const (
@@ -59,11 +59,12 @@ type Finding struct {
 // Expected coverage limits (encrypted archive/PDF, extraction caps, unavailable pdftotext)
 // populate Incomplete and Warnings rather than returning operational errors.
 type ContentResult struct {
-	Findings    []Finding
-	Warnings    []string
-	Incomplete  bool
-	Suppressed  bool
-	ContainsPDF bool
+	Findings      []Finding
+	Warnings      []string
+	Incomplete    bool
+	Suppressed    bool
+	ContainsPDF   bool
+	ContainsMedia bool
 }
 
 const (
@@ -81,6 +82,9 @@ func (r *ContentResult) Merge(other ContentResult) {
 	}
 	if other.ContainsPDF {
 		r.ContainsPDF = true
+	}
+	if other.ContainsMedia {
+		r.ContainsMedia = true
 	}
 	omittedBlock := false
 	omittedAny := false

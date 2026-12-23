@@ -41,6 +41,16 @@ type PolicyConfig struct {
 	GLiNERScript string `toml:"gliner_script"`
 	GLiNERModel  string `toml:"gliner_model"`
 
+	// Optional offline CPU media OCR + barcode sidecar (images & scanned PDFs).
+	MediaSocket           string   `toml:"media_socket"`
+	MediaPython           string   `toml:"media_python"`
+	MediaScript           string   `toml:"media_script"`
+	MediaModelDir         string   `toml:"media_model_dir"`
+	SensitiveMediaDirs    []string `toml:"sensitive_media_dirs"`
+	BlockExifGPS          *bool    `toml:"block_exif_gps"`
+	ScanMediaInPreCommit  bool     `toml:"scan_media_in_pre_commit"`
+	ScanMediaInGitHistory bool     `toml:"scan_media_in_git_history"`
+
 	// Optional path to Pi models.json or managed local endpoints file for Pi local-model verification.
 	LocalModelsFile string `toml:"local_models_file"`
 }
@@ -114,6 +124,59 @@ func (c *Config) BlockCryptoAddressesEnabled() bool {
 		return true
 	}
 	return *c.Policy.BlockCryptoAddresses
+}
+
+// BlockExifGPSEnabled returns true unless explicitly disabled in policy.toml.
+func (c *Config) BlockExifGPSEnabled() bool {
+	if c == nil || c.Policy.BlockExifGPS == nil {
+		return true
+	}
+	return *c.Policy.BlockExifGPS
+}
+
+// ResolvedSensitiveMediaDirs returns configured sensitive media directories, defaulting to
+// ~/Downloads, ~/Desktop, and ~/Pictures when omitted (an explicit empty slice disables them).
+func (c *Config) ResolvedSensitiveMediaDirs() []string {
+	if c != nil && c.Policy.SensitiveMediaDirs != nil {
+		return c.Policy.SensitiveMediaDirs
+	}
+	return []string{"~/Downloads", "~/Desktop", "~/Pictures"}
+}
+
+// MediaExtractorIdentity computes a stable hash of the active media helper and local model
+// manifest so blob-cache.json invalidates cleanly whenever helper/models are installed,
+// upgraded, or removed.
+func (c *Config) MediaExtractorIdentity() string {
+	if c == nil {
+		return "none"
+	}
+	sock := strings.TrimSpace(c.Policy.MediaSocket)
+	py := strings.TrimSpace(c.Policy.MediaPython)
+	script := strings.TrimSpace(c.Policy.MediaScript)
+	mdir := strings.TrimSpace(c.Policy.MediaModelDir)
+	if sock == "" && (py == "" || script == "" || mdir == "") {
+		return "none"
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "v=%s|sock=%s|py=%s|script=%s|mdir=%s", Version, sock, py, script, mdir)
+	if mdir != "" {
+		expDir := expandUserPath(mdir)
+		if b, err := os.ReadFile(filepath.Join(expDir, "manifest.json")); err == nil {
+			h.Write(b)
+		} else if ents, err := os.ReadDir(expDir); err == nil {
+			for _, ent := range ents {
+				if info, ierr := ent.Info(); ierr == nil {
+					fmt.Fprintf(h, "|%s:%d:%d", ent.Name(), info.Size(), info.ModTime().Unix())
+				}
+			}
+		}
+	}
+	if script != "" {
+		if info, err := os.Stat(expandUserPath(script)); err == nil {
+			fmt.Fprintf(h, "|script:%d:%d", info.Size(), info.ModTime().Unix())
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 func resolveCurrentUser() string {
@@ -254,12 +317,14 @@ func computePolicyHash(cfg *Config) string {
 	enc, _ := json.Marshal(struct {
 		Version     string
 		CurrentUser string
+		MediaID     string
 		Policy      PolicyConfig
 		Private     PrivateConfig
 		Allow       AllowConfig
 	}{
 		Version:     Version,
 		CurrentUser: cfg.CurrentUser,
+		MediaID:     cfg.MediaExtractorIdentity(),
 		Policy:      cfg.Policy,
 		Private:     cfg.Private,
 		Allow:       cfg.Allow,

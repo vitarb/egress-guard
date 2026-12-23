@@ -28,6 +28,16 @@ var (
 		`\b(?:postgres|postgresql|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://([^\s:/@'"]+):([^\s/'"]{4,})@([^\s/@'"]+)`,
 	)
 
+	// 2FA authenticator URIs, Wi-Fi QR credentials, and structurally validated ID document payloads.
+	reOTPAuthURI   = regexp.MustCompile(`(?i)\botpauth://(?:totp|hotp)/[^\s?]+\?[^\s]*\bsecret=[A-Z2-7]{8,}[^\s]*`)
+	reWiFiQR       = regexp.MustCompile(`(?i)\bWIFI:[^\r\n]*;P:([^;\r\n]{4,})`)
+	reAAMVAHeader  = regexp.MustCompile(`ANSI\s+636\d{3}`)
+	reAAMVAField   = regexp.MustCompile(`(?m)(?:^|\x0a|\x0d|\x1e)(?:DAQ|DCS|DAC|DBB|DAG|DAI|DAJ|DAK)[^\r\n]{2,}`)
+	reMRZLine1     = regexp.MustCompile(`^P<[A-Z<]{42}$`)
+	reMRZLine2     = regexp.MustCompile(`^[A-Z0-9<]{44}$`)
+	reIDCardHeader = regexp.MustCompile(`(?i)\b(?:driver(?:'s)?\s+licen[cs]e|identification\s+card|state\s+id\s+card)\b`)
+	reIDCardCorrob = regexp.MustCompile(`(?i)\b(?:dmv|restrictions|endorsements|organ\s+donor|class\s+[a-z0-9]|dln|dob|issued)\b`)
+
 	// Candidate payment card sequences (13-19 digits with optional spaces or dashes).
 	reCardCandidate = regexp.MustCompile(`(?:\b|[^\dA-Fa-f])((?:\d[ -]?){13,19})(?:\b|[^\dA-Fa-f])`)
 	reCardGrouped   = regexp.MustCompile(`^(?:\d{4}(?:-\d{4}){3}|\d{4}(?: \d{4}){3}|\d{4}-\d{6}-\d{5}|\d{4} \d{6} \d{5})$`)
@@ -468,6 +478,48 @@ func digitsOnly(s string) string {
 	return b.String()
 }
 
+func mrzCharVal(c byte) int {
+	switch {
+	case c == '<':
+		return 0
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'A' && c <= 'Z':
+		return int(c-'A') + 10
+	default:
+		return -1
+	}
+}
+
+func mrzCheckDigitValid(field string, check byte) bool {
+	if check < '0' || check > '9' {
+		return false
+	}
+	weights := [3]int{7, 3, 1}
+	sum := 0
+	for i := 0; i < len(field); i++ {
+		v := mrzCharVal(field[i])
+		if v < 0 {
+			return false
+		}
+		sum += v * weights[i%3]
+	}
+	return (sum % 10) == int(check-'0')
+}
+
+func isValidICAO9303TD3(line1, line2 string) bool {
+	if len(line1) != 44 || len(line2) != 44 {
+		return false
+	}
+	if !reMRZLine1.MatchString(line1) || !reMRZLine2.MatchString(line2) {
+		return false
+	}
+	// Verify check digits for passport number [0:9]/9, DOB [13:19]/19, and expiry [21:27]/27.
+	return mrzCheckDigitValid(line2[0:9], line2[9]) &&
+		mrzCheckDigitValid(line2[13:19], line2[19]) &&
+		mrzCheckDigitValid(line2[21:27], line2[27])
+}
+
 func luhnValid(digits string) bool {
 	if len(digits) < 13 || len(digits) > 19 {
 		return false
@@ -790,6 +842,72 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 			continue
 		}
 		add("secret.db-uri-password", "secret", "Database or broker URI containing embedded password", ActionBlock, m[0], text[m[0]:m[1]])
+	}
+
+	// 2b. 2FA authenticator otpauth:// URIs (all profiles -> block) and Wi-Fi QR credentials.
+	for _, loc := range reOTPAuthURI.FindAllStringIndex(text, -1) {
+		add("secret.otpauth-uri", "secret", "2FA authenticator URI containing embedded TOTP/HOTP secret", ActionBlock, loc[0], text[loc[0]:loc[1]])
+	}
+	for _, m := range reWiFiQR.FindAllStringSubmatchIndex(text, -1) {
+		pw := strings.TrimSpace(text[m[2]:m[3]])
+		if isPlaceholderPassword(pw) {
+			continue
+		}
+		act := ActionBlock
+		if profile == ProfileGitPrivate {
+			act = ActionWarn
+		}
+		add("secret.wifi-qr", "secret", "Wi-Fi QR payload containing network password", act, m[0], text[m[0]:m[1]])
+	}
+
+	// 2c. Structurally validated government ID formats: ICAO-9303 TD3 passport MRZ & AAMVA PDF417 barcode.
+	{
+		rawLines := strings.Split(text, "\n")
+		for i := 0; i+1 < len(rawLines); i++ {
+			l1 := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(rawLines[i]), " ", ""))
+			l2 := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(rawLines[i+1]), " ", ""))
+			if isValidICAO9303TD3(l1, l2) {
+				act := ActionBlock
+				if profile == ProfileGitPrivate {
+					act = ActionWarn
+				}
+				addAtLine("pii.passport-mrz", "pii", "Checksum-validated ICAO-9303 passport machine-readable zone (MRZ)", act, i+1, l1+"\n"+l2)
+			}
+		}
+		if reAAMVAHeader.MatchString(text) && len(reAAMVAField.FindAllStringIndex(text, 3)) >= 2 {
+			act := ActionBlock
+			if profile == ProfileGitPrivate {
+				act = ActionWarn
+			}
+			addAtLine("pii.aamva-barcode", "pii", "AAMVA driver license / government ID PDF417 barcode payload", act, 1, text[:min(len(text), 120)])
+		}
+		// Contextual license-header rule is strictly advisory on OCR-extracted text until calibrated.
+		if strings.HasSuffix(location, "::ocr") && reIDCardHeader.MatchString(text) && reIDCardCorrob.MatchString(text) {
+			act := ActionWarn
+			if profile == ProfilePublicStrict {
+				act = ActionReview
+			}
+			loc := reIDCardHeader.FindStringIndex(text)
+			ln := 1
+			if loc != nil {
+				ln = lineNumberAt(text, loc[0])
+			}
+			fp := FingerprintValue("pii.id-document-card", location)
+			out = append(out, Finding{
+				RuleID:      "pii.id-document-card",
+				Category:    "pii-advisory",
+				Description: "Government ID / driver license header detected in OCR text (advisory)",
+				Action:      act,
+				Profile:     profile,
+				Location:    location,
+				Line:        ln,
+				Commit:      commit,
+				Fingerprint: fp,
+				Redacted:    "<ADVISORY:ID_CARD>",
+				Advisory:    true,
+				Source:      "rules",
+			})
+		}
 	}
 
 	// 3. Luhn-validated payment cards (all profiles -> block).

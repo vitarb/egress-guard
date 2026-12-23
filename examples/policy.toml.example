@@ -27,3 +27,19 @@ private_visibility_ttl_seconds = 900
 # gliner_python = "/path/to/cpu-venv/bin/python"
 # gliner_script = "/path/to/egress-guard/python/egress_pii.py"
 # gliner_model = "/path/to/gliner2-privacy-filter-PII-multi"
+
+# Optional offline CPU media OCR + QR/PDF417 helper (provisioned via `egress-guard setup-media`).
+# media_socket = "/run/user/1000/egress-guard/media.sock"
+# media_python = "~/.local/share/egress-guard/media-venv/bin/python"
+# media_script = "~/.local/share/egress-guard/media/egress_media.py"
+# media_model_dir = "~/.cache/egress-guard/models/ppocrv6-tiny"
+
+# Sensitive user directories where unscanned/incomplete media reads require confirmation or deny.
+# sensitive_media_dirs = ["~/Downloads", "~/Desktop", "~/Pictures"]
+
+# Block embedded EXIF GPS coordinates in images under cloud-session and public-strict (default true).
+# block_exif_gps = true
+
+# Opt-in media OCR during Git hooks (disabled by default to keep commits/pushes fast on asset repos).
+# scan_media_in_pre_commit = false
+# scan_media_in_git_history = false

@@ -15,11 +15,17 @@ import (
 
 // ScanOptions controls a single scan invocation.
 type ScanOptions struct {
-	Profile     Profile
-	RepoRoot    string
-	Deep        bool // Run optional CPU-only GLiNER2 advisory prose reviewer
-	StrictPaths bool // Also block AllowedInfraPaths (for social publishing)
-	TreatAsText bool // True for stdin, hooks, commit/tag messages (never skip on \x00)
+	Profile       Profile
+	RepoRoot      string
+	Deep          bool // Run optional CPU-only GLiNER2 advisory prose reviewer
+	StrictPaths   bool // Also block AllowedInfraPaths (for social publishing)
+	TreatAsText   bool // True for stdin, hooks, commit/tag messages (never skip on \x00)
+	ScanMedia     bool // Enable optional CPU OCR + barcode scanning for images & scanned PDFs
+	NoMedia       bool // Explicitly disable media OCR even on direct image targets
+	RequireMedia  bool // Mark Incomplete if ScanMedia is requested but media helper is unavailable
+	MediaImageCap int  // Optional cap on images inspected per scan invocation
+	OCRPDFPages   int  // Optional explicit cap of PDF pages to rasterize via OCR
+	MediaDedup    *mediaDedupCache
 }
 
 // BatchItem represents one named text item in `--stdin-json` batch scans.
@@ -84,6 +90,19 @@ func (e *Engine) scanContentWithBudget(ctx context.Context, data []byte, repoRoo
 				return res, cerr
 			}
 			res.Merge(cres)
+			filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, res.Findings)
+			res.Findings = filtered
+			if suppressed {
+				res.Suppressed = true
+			}
+			return res, nil
+		}
+		if imgKind := detectImageKind(data); imgKind != "" {
+			ires, ierr := e.scanImageBytes(ctx, imgKind, data, repoRoot, relPath, commit, opts, budget)
+			if ierr != nil {
+				return res, ierr
+			}
+			res.Merge(ires)
 			filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, res.Findings)
 			res.Findings = filtered
 			if suppressed {
@@ -241,12 +260,20 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 		text string
 	}
 
-	scanFile := func(fullPath string) {
+	if opts.MediaDedup == nil {
+		opts.MediaDedup = newMediaDedupCache()
+	}
+	scanFile := func(fullPath string, explicitTarget bool) {
 		rel := fullPath
 		if opts.RepoRoot != "" {
 			if r, err := filepath.Rel(opts.RepoRoot, fullPath); err == nil && !strings.HasPrefix(r, "..") {
 				rel = r
 			}
+		}
+		fileOpts := opts
+		if explicitTarget && !opts.NoMedia {
+			// Explicit CLI file targets inspect images & scanned PDFs when helper is available.
+			fileOpts.ScanMedia = true
 		}
 		info, err := os.Lstat(fullPath)
 		if err != nil {
@@ -290,7 +317,7 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 				res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read symlink target %s: %v", rel, derr))
 				return
 			}
-			cres, ferr := e.ScanContent(ctx, data, opts.RepoRoot, rel, "", opts)
+			cres, ferr := e.ScanContent(ctx, data, opts.RepoRoot, rel, "", fileOpts)
 			if ferr != nil {
 				res.Incomplete = true
 				res.Warnings = append(res.Warnings, fmt.Sprintf("scan error on symlink target %s: %v", rel, ferr))
@@ -316,7 +343,7 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 			res.Warnings = append(res.Warnings, fmt.Sprintf("cannot read %s: %v", rel, err))
 			return
 		}
-		cres, err := e.ScanContent(ctx, data, opts.RepoRoot, rel, "", opts)
+		cres, err := e.ScanContent(ctx, data, opts.RepoRoot, rel, "", fileOpts)
 		if err != nil {
 			res.Incomplete = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf("scan error on %s: %v", rel, err))
@@ -345,7 +372,7 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 			continue
 		}
 		if !info.IsDir() {
-			scanFile(t)
+			scanFile(t, true)
 			continue
 		}
 		_ = filepath.WalkDir(t, func(p string, d fs.DirEntry, werr error) error {
@@ -361,7 +388,7 @@ func (e *Engine) ScanPaths(ctx context.Context, targets []string, opts ScanOptio
 				}
 				return nil
 			}
-			scanFile(p)
+			scanFile(p, false)
 			return nil
 		})
 	}

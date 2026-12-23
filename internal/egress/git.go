@@ -276,8 +276,9 @@ func (e *Engine) RunGitPreCommit(ctx context.Context) (*ScanResult, error) {
 				res.Findings = append(res.Findings, e.ScanPathOnly(root, targetPath, "", ProfileGitPrivate)...)
 			}
 			cres, serr := e.ScanContent(ctx, data, root, ent.Path, "", ScanOptions{
-				Profile:  ProfileGitPrivate,
-				RepoRoot: root,
+				Profile:   ProfileGitPrivate,
+				RepoRoot:  root,
+				ScanMedia: e.Cfg.Policy.ScanMediaInPreCommit,
 			})
 			if serr != nil {
 				return serr
@@ -757,6 +758,7 @@ func (e *Engine) RunGitPrePush(ctx context.Context, remoteName, remoteURL string
 		uncachedOIDs = append(uncachedOIDs, oid)
 	}
 
+	mediaDedup := newMediaDedupCache()
 	missingBlobs, skippedBlobs, err := batchReadGitObjects(ctx, root, uncachedOIDs, func(oid, objType string, data []byte) error {
 		if objType != "blob" {
 			return nil
@@ -766,10 +768,13 @@ func (e *Engine) RunGitPrePush(ctx context.Context, remoteName, remoteURL string
 		hadSuppressed := false
 		hadIncomplete := false
 		hadPDF := false
+		hadMedia := false
 		for p := range blobPaths[oid] {
 			cres, serr := e.ScanContent(ctx, data, root, p, "", ScanOptions{
-				Profile:  profile,
-				RepoRoot: root,
+				Profile:    profile,
+				RepoRoot:   root,
+				ScanMedia:  e.Cfg.Policy.ScanMediaInGitHistory,
+				MediaDedup: mediaDedup,
 			})
 			if serr != nil {
 				return serr
@@ -784,6 +789,9 @@ func (e *Engine) RunGitPrePush(ctx context.Context, remoteName, remoteURL string
 			if cres.ContainsPDF {
 				hadPDF = true
 			}
+			if cres.ContainsMedia {
+				hadMedia = true
+			}
 			res.Warnings = append(res.Warnings, cres.Warnings...)
 			for _, f := range cres.Findings {
 				// Preserve inner archive member sensitive-file findings (archive::member); skip only outer duplicate.
@@ -794,8 +802,8 @@ func (e *Engine) RunGitPrePush(ctx context.Context, remoteName, remoteURL string
 				res.Findings = append(res.Findings, f)
 			}
 		}
-		// Cache only complete, clean, non-suppressed, non-PDF blobs.
-		if !hadFinding && !hadSuppressed && !hadIncomplete && !hadPDF {
+		// Cache only complete, clean, non-suppressed, non-PDF blobs (and media only when fully scanned under PolicyHash).
+		if !hadFinding && !hadSuppressed && !hadIncomplete && !hadPDF && (!hadMedia || e.Cfg.Policy.ScanMediaInGitHistory) {
 			cacheKey := oid + "|" + e.Cfg.PolicyHash + "|" + string(profile)
 			blobCache.Clean[cacheKey] = time.Now().Unix()
 			cacheDirty = true

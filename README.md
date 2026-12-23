@@ -35,9 +35,9 @@ egress-guard doctor-check
 
 | Surface | Hooks / Mechanism | Key Protections |
 |---|---|---|
-| **Antigravity** | `PreToolUse`, `PreInvocation` | POSIX shell AST, PDF/archive pre-read scan, two-layer session quarantine |
-| **Claude Code** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks, tool/document denials, post-tool halt + session quarantine |
-| **Codex** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks before rollout, shell/file denials, tool-output redaction |
+| **Antigravity** | `PreToolUse`, `PreInvocation` | POSIX shell AST, PDF/archive/image pre-read & `curl` upload guard, two-layer session quarantine |
+| **Claude Code** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks, tool/document/image denials, post-tool halt + session quarantine |
+| **Codex** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks before rollout, shell/file/image denials, tool-output redaction |
 | **Pi** | 6 lifecycle hooks + optional `serve-uds` | Full outbound payload scrubbing; managed local loopback models bypass automatically |
 | **Git 2.56+** | `pre-commit`, `commit-msg`, `pre-push` | Staged blob scan + full reachable history walk (catches commit-then-delete leaks) |
 | **CLI / Docs** | `egress-guard scan` | Files, directories, `--stdin`, `--stdin-json`, optional offline CPU GLiNER2 (`--deep`) |
@@ -51,24 +51,24 @@ egress-guard doctor-check
 | Content | What Gets Inspected |
 |---|---|
 | **Plain text & code** | Prompts, tool inputs/outputs, source files, logs, JSON, stdin (including UTF-16, NUL-byte, and zero-width Unicode evasion) |
-| **File paths** | Credential files, SSH/PGP keys, cloud/DB configs, `.env*`, `/proc/*/environ` |
-| **Shell commands** | POSIX shell AST (`mvdan.cc/sh/v3`): sensitive reads, env dumps, nested `sh -c`/`eval`, pipes to `xargs`, substitutions, globs, inline scripts |
-| **Archives** | ZIP, JAR, TAR, GZIP, `.tar.gz` — member paths and recursively extracted contents |
-| **Office documents** | DOCX, XLSX, PPTX, ODT, ODS, ODP — XML text runs (split-run safe), attributes, and `.rels` links |
-| **PDFs** | Extractable text via local `pdftotext` |
+| **File paths** | Credential files, SSH/PGP keys, cloud/DB configs, `.env*`, `/proc/*/environ` (canonical `EvalSymlinks` resolution) |
+| **Shell commands** | POSIX shell AST (`mvdan.cc/sh/v3`): sensitive reads, env dumps, nested `sh -c`/`eval`, pipes to `xargs`, `curl`/`scp` file uploads, substitutions, globs, inline scripts |
+| **Images & metadata** | Pure-Go PNG (`tEXt`/`iTXt`/`zTXt`/`eXIf`), JPEG/TIFF/WebP EXIF/GPS/XMP, GIF comments (zero external deps); optional CPU `PP-OCRv6-tiny` OCR + `zxing-cpp` QR/PDF417 barcodes |
+| **Archives & Office docs** | ZIP, JAR, TAR, GZIP, `.tar.gz`, DOCX, XLSX, PPTX, ODT, ODS, ODP — member paths, XML text runs (split-run safe), attributes, `.rels` links, and recursively embedded images |
+| **PDFs** | Extractable text via local `pdftotext` plus page-aware `pdftoppm` OCR on image-only pages when the optional media helper is installed |
 | **Git objects** | Staged files, commit messages, author/committer/tagger identities, pushed ref names, and full reachable history |
 
 ### Sensitive Data Detected
 
 | Category | Checks |
 |---|---|
-| **Credentials & keys** | 250+ Betterleaks v2 detectors, armored RSA/EC/Ed25519/PGP private keys, DB/broker URIs with passwords |
-| **Personal & financial** | Luhn-validated payment cards, contextual US SSNs, checksum-validated IBANs |
+| **Credentials & keys** | 250+ Betterleaks v2 detectors, armored RSA/EC/Ed25519/PGP private keys, DB/broker URIs with passwords, 2FA `otpauth://` TOTP/HOTP URIs, Wi-Fi QR credentials |
+| **Personal & financial** | Luhn-validated payment cards, contextual US SSNs, checksum-validated IBANs, EXIF GPS coordinates, ICAO-9303 passport MRZs, AAMVA driver's license PDF417 barcodes |
 | **Private canaries** | Owner-only `pii-private.toml`: emails, phones, normalized street addresses, names, custom secrets, Unicode whole-word `banned_words` |
 | **Wallets & keypairs** | Checksum-verified BIP-39 mnemonics, BIP-32/SLIP-132 extended keys, WIF, Bech32/Base58Check Bitcoin addresses, EVM private keys, Ed25519 keypairs |
 | **Infrastructure** | Tailscale DNS/IPv4/IPv6, configured internal hostnames, local home/workstation paths |
 
-Archive limits: **16 MiB expanded · 4 MiB per entry · 256 members · depth 2**. Encrypted or image-only PDFs and exceeded limits report `Incomplete`.  
+Archive & media limits: **16 MiB input/expanded · 4 MiB per archive entry · 256 members · depth 2 · 40M pixels**. Encrypted PDFs, animated/multi-frame caps, or unconfigured media reads inside `sensitive_media_dirs` (`~/Downloads`, `~/Desktop`, `~/Pictures`) report `Incomplete`.  
 Diagnostics never echo raw secret bytes. Exit codes: `0` clean, `10` blocked, `20` incomplete scan / error.
 
 ---
@@ -150,10 +150,23 @@ Symlink `integrations/pi/egress-guard.ts` into `~/.pi/agent/extensions/`. Manage
 
 </details>
 
+### Pictures, QR Codes & Scanned PDFs (Optional Offline CPU Helper)
+
+Pure-Go image metadata inspection (PNG `tEXt`/`iTXt`/`zTXt`/`eXIf`, JPEG/TIFF/WebP EXIF/GPS/XMP) works out of the box with zero extra dependencies. To also enable **offline CPU OCR** (`PP-OCRv6-tiny`, 6.58 MiB ONNX), **QR/PDF417 barcode decoding** (`zxing-cpp`), and **scanned image-only PDF OCR** (Linux x86_64/arm64 or macOS arm64 14+, Python 3.10–3.13):
+
+```bash
+egress-guard setup-media
+egress-guard doctor-check
+```
+
+`setup-media` unpacks the embedded helper, installs CPU binary wheels into `~/.local/share/egress-guard/media-venv`, downloads and SHA-256 verifies the 4 model/dictionary artifacts (or accepts `--model-bundle <local-dir-or-tar>` for air-gapped installs), updates `policy.toml`, and runs 4 independent synthetic fixtures (OCR, QR, clean image, scanned PDF). Runtime inference is 100% offline. For `~150 ms` warm latency (~210 MiB RSS, zero VRAM), run the optional persistent UDS daemon ([systemd example](examples/egress-guard-media.service.example)).
+
 ### CLI Scanning
 
 ```bash
 egress-guard scan --profile public-strict README.md
+egress-guard scan --profile cloud-session ~/Downloads/screenshot.png
+egress-guard scan --profile public-strict --media ./docs/
 egress-guard scan --stdin --profile public-strict --strict-paths --format json < post.md
 egress-guard scan --profile public-strict --deep docs/article.md
 ```

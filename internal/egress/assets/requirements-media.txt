@@ -1,0 +1,15 @@
+# CPU-only binary-wheel dependency lock for egress-guard optional media OCR + barcode helper.
+# Tested intersection: Linux x86_64/arm64, macOS arm64 (14+), Python 3.10-3.13.
+rapidocr>=3.10.0,<4.0
+onnxruntime>=1.20.0
+zxing-cpp>=2.2.0
+pillow>=10.0.0
+numpy>=1.26.0
+opencv-python-headless>=4.9.0
+shapely>=2.0.0
+pyclipper>=1.3.0
+PyYAML>=6.0.0
+omegaconf>=2.3.0
+tqdm>=4.66.0
+colorlog>=6.8.0
+requests>=2.31.0

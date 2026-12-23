@@ -21,12 +21,26 @@ const (
 	maxContainerEntryBytes   = 4 * 1024 * 1024
 	maxContainerExpandedSize = 16 * 1024 * 1024
 	maxContainerDepth        = 2
+	defaultMaxMediaImages    = 12
 	pdfExtractTimeout        = 2500 * time.Millisecond
 )
 
 type containerBudget struct {
-	membersUsed int
-	bytesUsed   int64
+	membersUsed     int
+	bytesUsed       int64
+	mediaImagesUsed int
+}
+
+func (b *containerBudget) takeMediaImage(capOverride int) bool {
+	limit := defaultMaxMediaImages
+	if capOverride > 0 {
+		limit = capOverride
+	}
+	if b.mediaImagesUsed >= limit {
+		return false
+	}
+	b.mediaImagesUsed++
+	return true
 }
 
 func (b *containerBudget) remainingBytes() int64 {
@@ -494,8 +508,8 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 	return res, nil
 }
 
-func resolveTrustedPDFToText() string {
-	if override := strings.TrimSpace(os.Getenv("EGRESS_GUARD_PDFTOTEXT")); override != "" {
+func resolveTrustedBinary(envName, binName string) string {
+	if override := strings.TrimSpace(os.Getenv(envName)); override != "" {
 		if override == "none" || override == "disabled" {
 			return ""
 		}
@@ -506,7 +520,7 @@ func resolveTrustedPDFToText() string {
 		}
 		return ""
 	}
-	p, err := exec.LookPath("pdftotext")
+	p, err := exec.LookPath(binName)
 	if err != nil {
 		return ""
 	}
@@ -515,6 +529,20 @@ func resolveTrustedPDFToText() string {
 		return ""
 	}
 	return abs
+}
+
+// ResolvePDFToText returns the trusted pdftotext binary path (honoring EGRESS_GUARD_PDFTOTEXT).
+func ResolvePDFToText() string {
+	return resolveTrustedBinary("EGRESS_GUARD_PDFTOTEXT", "pdftotext")
+}
+
+// ResolvePDFToPPM returns the trusted pdftoppm binary path (honoring EGRESS_GUARD_PDFTOPPM).
+func ResolvePDFToPPM() string {
+	return resolveTrustedBinary("EGRESS_GUARD_PDFTOPPM", "pdftoppm")
+}
+
+func resolveTrustedPDFToText() string {
+	return ResolvePDFToText()
 }
 
 func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, relPath, commit string, opts ScanOptions, budget *containerBudget) (ContentResult, error) {
@@ -526,7 +554,7 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 		return res, nil
 	}
 
-	pdfBin := resolveTrustedPDFToText()
+	pdfBin := ResolvePDFToText()
 	if pdfBin == "" {
 		res.Incomplete = true
 		res.Warnings = append(res.Warnings, fmt.Sprintf("pdftotext unavailable; PDF content not inspected: %s", relPath))
@@ -578,21 +606,140 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 		res.Warnings = append(res.Warnings, fmt.Sprintf("PDF text extraction failed (encrypted or malformed): %s", relPath))
 	}
 
-	trimmed := strings.TrimSpace(string(extracted))
-	if trimmed != "" {
-		childOpts := opts
-		childOpts.TreatAsText = true
-		// Scan extracted PDF text directly without re-running outer path check.
-		textRes, serr := e.scanTextBytes(extracted, repoRoot, relPath, commit, childOpts)
-		if serr != nil {
-			return res, serr
+	// Page-aware split using Poppler form-feed (\f) separators.
+	rawText := string(extracted)
+	rawPages := strings.Split(rawText, "\f")
+	if len(rawPages) > 1 && strings.TrimSpace(rawPages[len(rawPages)-1]) == "" {
+		rawPages = rawPages[:len(rawPages)-1]
+	}
+	var blankPages []int
+	hasAnyText := false
+	for i, pageText := range rawPages {
+		tr := strings.TrimSpace(pageText)
+		if len(tr) >= 16 {
+			hasAnyText = true
+			childOpts := opts
+			childOpts.TreatAsText = true
+			loc := relPath
+			if len(rawPages) > 1 {
+				loc = fmt.Sprintf("%s::page-%d", relPath, i+1)
+			}
+			textRes, serr := e.scanTextBytes([]byte(pageText), repoRoot, loc, commit, childOpts)
+			if serr != nil {
+				return res, serr
+			}
+			res.Merge(textRes)
+		} else {
+			if tr != "" {
+				hasAnyText = true
+				childOpts := opts
+				childOpts.TreatAsText = true
+				textRes, serr := e.scanTextBytes([]byte(pageText), repoRoot, fmt.Sprintf("%s::page-%d", relPath, i+1), commit, childOpts)
+				if serr != nil {
+					return res, serr
+				}
+				res.Merge(textRes)
+			}
+			blankPages = append(blankPages, i+1)
 		}
-		res.Merge(textRes)
-	} else if !res.Incomplete {
-		// Zero extracted text: if the PDF contains embedded image objects, surface honest incomplete coverage.
-		if bytes.Contains(data, []byte("/Image")) || bytes.Contains(data, []byte("/XObject")) {
+	}
+
+	hasImages := bytes.Contains(data, []byte("/Image")) || bytes.Contains(data, []byte("/XObject"))
+	// Determine which pages should be rasterized for OCR.
+	var ocrPages []int
+	if opts.OCRPDFPages > 0 {
+		totalPages := len(rawPages)
+		if totalPages == 0 {
+			totalPages = 1
+		}
+		for p := 1; p <= totalPages; p++ {
+			ocrPages = append(ocrPages, p)
+		}
+	} else if hasImages && len(blankPages) > 0 {
+		// Trigger page-aware OCR on blank/image-only pages (and when whole PDF has no text).
+		if !hasAnyText || opts.ScanMedia {
+			ocrPages = blankPages
+		}
+	}
+
+	if len(ocrPages) > 0 && !res.Incomplete {
+		ppmBin := ResolvePDFToPPM()
+		if !opts.ScanMedia || !e.IsMediaHelperConfigured() || ppmBin == "" {
+			if !hasAnyText {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("PDF has no extractable text layer (likely scanned/image-only): %s", relPath))
+			}
+			return res, nil
+		}
+
+		maxPages := 10
+		if opts.OCRPDFPages > 0 {
+			maxPages = opts.OCRPDFPages
+		} else if opts.MediaImageCap > 0 && opts.MediaImageCap < maxPages {
+			maxPages = opts.MediaImageCap
+		}
+		pagesToScan := ocrPages
+		if len(pagesToScan) > maxPages {
+			pagesToScan = pagesToScan[:maxPages]
 			res.Incomplete = true
-			res.Warnings = append(res.Warnings, fmt.Sprintf("PDF has no extractable text layer (likely scanned/image-only): %s", relPath))
+			res.Warnings = append(res.Warnings, fmt.Sprintf("scanned PDF OCR capped at %d/%d image-only page(s): %s", maxPages, len(ocrPages), relPath))
+		}
+
+		tmpDir, terr := os.MkdirTemp("", "egress-pdf-ocr-*")
+		if terr != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("failed to create temp dir for PDF OCR: %s", relPath))
+			return res, nil
+		}
+		defer os.RemoveAll(tmpDir)
+		_ = os.Chmod(tmpDir, 0o700)
+
+		tmpPDF := filepath.Join(tmpDir, "in.pdf")
+		if werr := os.WriteFile(tmpPDF, data, 0o600); werr != nil {
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("failed to stage PDF for OCR: %s", relPath))
+			return res, nil
+		}
+
+		for _, pageNum := range pagesToScan {
+			if ctx.Err() != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("scanned PDF OCR deadline exceeded on page %d: %s", pageNum, relPath))
+				break
+			}
+			outPrefix := filepath.Join(tmpDir, fmt.Sprintf("p%d", pageNum))
+			rcmd := exec.CommandContext(ctx, ppmBin, "-png", "-scale-to", "2048", "-f", fmt.Sprintf("%d", pageNum), "-l", fmt.Sprintf("%d", pageNum), tmpPDF, outPrefix)
+			rcmd.WaitDelay = 250 * time.Millisecond
+			rcmd.Env = []string{
+				"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+				"LANG=C.UTF-8",
+				"LC_ALL=C.UTF-8",
+			}
+			if rerr := rcmd.Run(); rerr != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("pdftoppm failed on page %d of %s", pageNum, relPath))
+				continue
+			}
+			matches, _ := filepath.Glob(outPrefix + "*.png")
+			if len(matches) == 0 {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("pdftoppm produced no image for page %d of %s", pageNum, relPath))
+				continue
+			}
+			pngBytes, perr := os.ReadFile(matches[0])
+			_ = os.Remove(matches[0])
+			if perr != nil || len(pngBytes) == 0 || len(pngBytes) > maxMediaInputBytes {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("rendered PDF page %d unreadable or >16 MiB: %s", pageNum, relPath))
+				continue
+			}
+			pageOpts := opts
+			pageOpts.ScanMedia = true
+			pageRes, serr := e.scanImageBytes(ctx, "png", pngBytes, repoRoot, fmt.Sprintf("%s::page-%d", relPath, pageNum), commit, pageOpts, budget)
+			if serr != nil {
+				return res, serr
+			}
+			res.Merge(pageRes)
 		}
 	}
 

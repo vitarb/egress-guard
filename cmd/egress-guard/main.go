@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/vitarb/egress-guard/internal/egress"
 )
@@ -20,7 +21,7 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `egress-guard %s — lightweight local secret & PII egress guard
 
 Usage:
-  egress-guard scan [--profile cloud-session|git-private|public-strict] [--stdin|--stdin-json] [--location NAME] [--format text|json] [--deep] [--strict-paths] [paths...]
+  egress-guard scan [--profile cloud-session|git-private|public-strict] [--stdin|--stdin-json] [--location NAME] [--format text|json] [--deep] [--strict-paths] [--media|--no-media] [--ocr-pdf-pages N] [paths...]
   egress-guard git-hook pre-commit
   egress-guard git-hook commit-msg <msg-file>
   egress-guard git-hook pre-push [--profile PROFILE] [remote-name] [remote-url]
@@ -28,6 +29,7 @@ Usage:
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
   egress-guard unquarantine [--list | --all | <conversation-id>]
+  egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
   egress-guard version
 `, egress.Version)
@@ -85,6 +87,9 @@ func cmdScan(args []string) int {
 	format := fs.String("format", "text", "Output format: text|json")
 	deep := fs.Bool("deep", false, "Run optional CPU-only GLiNER2 advisory prose reviewer (public-strict only)")
 	strictPaths := fs.Bool("strict-paths", false, "Also flag configured allowed_infra_paths (for public social copy)")
+	scanMedia := fs.Bool("media", false, "Also run optional image OCR/barcode scanning during directory walks")
+	noMedia := fs.Bool("no-media", false, "Disable optional media OCR/barcode scanning even on direct image targets")
+	ocrPDFPages := fs.Int("ocr-pdf-pages", 0, "Rasterize and OCR up to N pages per PDF (even pages with existing text)")
 	repoRoot := fs.String("repo", "", "Optional repository root for allowlist matching")
 	if err := fs.Parse(args); err != nil {
 		return egress.ExitIncomplete
@@ -109,6 +114,9 @@ func cmdScan(args []string) int {
 		RepoRoot:    *repoRoot,
 		Deep:        *deep,
 		StrictPaths: *strictPaths,
+		ScanMedia:   *scanMedia && !*noMedia,
+		NoMedia:     *noMedia,
+		OCRPDFPages: *ocrPDFPages,
 	}
 
 	if *useStdinJSON {
@@ -397,10 +405,42 @@ func cmdDoctorCheck() int {
 	// Environment & hook wiring status summary (strictly read-only, never prints secret values).
 	home, _ := os.UserHomeDir()
 	pdfStatus := "missing (install poppler-utils for PDF inspection)"
-	if p, err := exec.LookPath("pdftotext"); err == nil {
+	if p := egress.ResolvePDFToText(); p != "" {
 		pdfStatus = "ready (" + p + ")"
 	}
 	fmt.Printf("  pdftotext:     %s\n", pdfStatus)
+
+	ppmStatus := "missing (install poppler-utils for scanned-PDF OCR)"
+	ppmBin := egress.ResolvePDFToPPM()
+	if ppmBin != "" {
+		ppmStatus = "ready (" + ppmBin + ")"
+	}
+	fmt.Printf("  pdftoppm:      %s\n", ppmStatus)
+
+	mediaCtx, mediaCancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer mediaCancel()
+	mh := eng.CheckMediaHealth(mediaCtx)
+	fmt.Printf("  media OCR/QR:  %s\n", mh.Detail)
+
+	mediaFailed := false
+	if mh.Configured {
+		if !mh.Ready {
+			fmt.Fprintln(os.Stderr, "FAIL: media OCR/barcode helper is configured in policy.toml but unavailable")
+			mediaFailed = true
+		} else {
+			if err := runDoctorMediaSelfTests(mediaCtx, eng, ppmBin != ""); err != nil {
+				fmt.Fprintf(os.Stderr, "FAIL: media self-test failed: %v\n", err)
+				mediaFailed = true
+			} else {
+				fmt.Printf("  media verify:  PASS (independent OCR, QR, clean-image%s fixtures; zero raw echo)\n", func() string {
+					if ppmBin != "" {
+						return ", scanned-PDF"
+					}
+					return ""
+				}())
+			}
+		}
+	}
 
 	privStatus := "not configured (optional)"
 	if info, err := os.Stat(cfg.PrivatePath); err == nil {
@@ -450,7 +490,193 @@ func cmdDoctorCheck() int {
 	if recs, err := eng.ListQuarantinedSessions(); err == nil && len(recs) > 0 {
 		fmt.Printf("  quarantined:   %d session(s) (run `egress-guard unquarantine --list`)\n", len(recs))
 	}
+	if mediaFailed {
+		return egress.ExitIncomplete
+	}
 	return 0
+}
+
+// runDoctorMediaSelfTests proves OCR, barcode, clean-image, and scanned-PDF inspection
+// independently with zero raw secret echo.
+func runDoctorMediaSelfTests(ctx context.Context, eng *egress.Engine, hasPDFToPPM bool) error {
+	// 1. OCR-only PNG fixture (synthetic GitHub PAT; zero raw echo check).
+	fakePat := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+	ocrPNG := egress.RenderSyntheticTextPNG([]string{"TOKEN=" + fakePat})
+	r1, err := eng.ScanContent(ctx, ocrPNG, "", "doctor-ocr.png", "", egress.ScanOptions{
+		Profile:      egress.ProfileCloudSession,
+		ScanMedia:    true,
+		RequireMedia: true,
+	})
+	if err != nil || r1.Incomplete {
+		return fmt.Errorf("OCR-only PNG incomplete/error: err=%v warnings=%v", err, r1.Warnings)
+	}
+	foundOCR := false
+	for _, f := range r1.Findings {
+		if f.Action == egress.ActionBlock && strings.HasPrefix(f.RuleID, "secret.") {
+			foundOCR = true
+		}
+	}
+	if !foundOCR {
+		return fmt.Errorf("OCR-only PNG did not trigger expected secret.* block (findings=%d)", len(r1.Findings))
+	}
+	if b, _ := json.Marshal(r1); strings.Contains(string(b), fakePat) {
+		return fmt.Errorf("OCR-only PNG leaked raw token into diagnostics")
+	}
+
+	// 2. Barcode-only QR PNG fixture (synthetic 2FA otpauth URI).
+	qrPNG := egress.RenderSyntheticQRPNG()
+	r2, err := eng.ScanContent(ctx, qrPNG, "", "doctor-qr.png", "", egress.ScanOptions{
+		Profile:      egress.ProfileCloudSession,
+		ScanMedia:    true,
+		RequireMedia: true,
+	})
+	if err != nil || r2.Incomplete {
+		return fmt.Errorf("QR-only PNG incomplete/error: err=%v warnings=%v", err, r2.Warnings)
+	}
+	foundQR := false
+	for _, f := range r2.Findings {
+		if f.RuleID == "secret.otpauth-uri" && f.Action == egress.ActionBlock {
+			foundQR = true
+		}
+	}
+	if !foundQR {
+		return fmt.Errorf("QR-only PNG did not trigger secret.otpauth-uri block (findings=%v)", r2.Findings)
+	}
+	if b, _ := json.Marshal(r2); strings.Contains(string(b), "JBSWY3DPEHPK3PXP") {
+		return fmt.Errorf("QR-only PNG leaked raw TOTP secret into diagnostics")
+	}
+
+	// 3. Clean PNG fixture (must pass cleanly with 0 findings and complete coverage).
+	cleanPNG := egress.RenderSyntheticTextPNG([]string{"func health() { return 200 }"})
+	r3, err := eng.ScanContent(ctx, cleanPNG, "", "doctor-clean.png", "", egress.ScanOptions{
+		Profile:      egress.ProfileCloudSession,
+		ScanMedia:    true,
+		RequireMedia: true,
+	})
+	if err != nil || r3.Incomplete || len(r3.Findings) > 0 {
+		return fmt.Errorf("clean PNG fixture failed: err=%v incomplete=%v findings=%v", err, r3.Incomplete, r3.Findings)
+	}
+
+	// 4. Real rendered scanned-PDF fixture (zero text layer; pdftoppm + OCR).
+	if hasPDFToPPM && egress.ResolvePDFToText() != "" {
+		fakeSSN := "123" + "-" + "45" + "-" + "6789"
+		scannedPDF := egress.BuildScannedImagePDF([]string{"Taxpayer SSN " + fakeSSN})
+		r4, err := eng.ScanContent(ctx, scannedPDF, "", "doctor-scanned.pdf", "", egress.ScanOptions{
+			Profile:      egress.ProfileCloudSession,
+			ScanMedia:    true,
+			RequireMedia: true,
+		})
+		if err != nil || r4.Incomplete {
+			return fmt.Errorf("scanned-PDF fixture incomplete/error: err=%v warnings=%v", err, r4.Warnings)
+		}
+		foundSSN := false
+		for _, f := range r4.Findings {
+			if f.RuleID == "pii.ssn-contextual" && f.Action == egress.ActionBlock {
+				foundSSN = true
+			}
+		}
+		if !foundSSN {
+			return fmt.Errorf("scanned-PDF fixture did not trigger pii.ssn-contextual block (findings=%v)", r4.Findings)
+		}
+		if b, _ := json.Marshal(r4); strings.Contains(string(b), fakeSSN) {
+			return fmt.Errorf("scanned-PDF fixture leaked raw SSN into diagnostics")
+		}
+	}
+	return nil
+}
+
+func cmdSetupMedia(args []string) int {
+	home, _ := os.UserHomeDir()
+	dataHome := strings.TrimSpace(os.Getenv("XDG_DATA_HOME"))
+	if dataHome == "" && home != "" {
+		dataHome = filepath.Join(home, ".local", "share")
+	}
+	cacheHome := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME"))
+	if cacheHome == "" && home != "" {
+		cacheHome = filepath.Join(home, ".cache")
+	}
+	defaultAssets := filepath.Join(dataHome, "egress-guard", "media")
+	defaultVenv := filepath.Join(dataHome, "egress-guard", "media-venv")
+	defaultModels := filepath.Join(cacheHome, "egress-guard", "models", "ppocrv6-tiny")
+
+	fs := flag.NewFlagSet("setup-media", flag.ContinueOnError)
+	venvDir := fs.String("venv", defaultVenv, "Path to dedicated CPU-only Python virtualenv")
+	modelDir := fs.String("model-dir", defaultModels, "Directory to store SHA-256 verified ONNX models and dictionary")
+	modelBundle := fs.String("model-bundle", "", "Optional local dir or tarball containing ONNX models + dictionary (offline install)")
+	pythonBin := fs.String("python", "python3", "Base Python 3.10-3.13 executable to create venv")
+	threads := fs.Int("threads", 4, "ONNX Runtime intra-op CPU threads")
+	noConfig := fs.Bool("no-config", false, "Do not update ~/.config/egress-guard/policy.toml")
+	if err := fs.Parse(args); err != nil {
+		return egress.ExitIncomplete
+	}
+
+	scriptPath, reqPath, err := egress.WriteEmbeddedMediaAssets(defaultAssets)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] %v\n", err)
+		return egress.ExitIncomplete
+	}
+	fmt.Printf("Materialized helper: %s\n", scriptPath)
+
+	venvPython := filepath.Join(*venvDir, "bin", "python")
+	if _, err := os.Stat(venvPython); os.IsNotExist(err) {
+		fmt.Printf("Creating venv at %s ...\n", *venvDir)
+		cmd := exec.Command(*pythonBin, "-m", "venv", *venvDir)
+		cmd.Stdout = os.Stdout
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "[egress-guard] venv creation failed: %v\n", err)
+			return egress.ExitIncomplete
+		}
+	}
+
+	fmt.Printf("Installing binary-wheel CPU dependencies from %s ...\n", reqPath)
+	pipCmd := exec.Command(venvPython, "-m", "pip", "install", "--upgrade", "--only-binary=:all:", "-r", reqPath)
+	pipCmd.Stdout = os.Stdout
+	pipCmd.Stderr = os.Stderr
+	if err := pipCmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] pip install failed (ensure Python 3.10-3.13 on Linux x86_64/arm64 or macOS arm64 14+): %v\n", err)
+		return egress.ExitIncomplete
+	}
+
+	prefetchArgs := []string{scriptPath, "--prefetch", "--model-dir", *modelDir, "--threads", fmt.Sprintf("%d", *threads)}
+	if strings.TrimSpace(*modelBundle) != "" {
+		prefetchArgs = append(prefetchArgs, "--model-bundle", *modelBundle)
+	}
+	preCmd := exec.Command(venvPython, prefetchArgs...)
+	preCmd.Stdout = os.Stdout
+	preCmd.Stderr = os.Stderr
+	if err := preCmd.Run(); err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] model prefetch failed: %v\n", err)
+		return egress.ExitIncomplete
+	}
+
+	cfg, err := egress.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] load config: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	if !*noConfig {
+		updated, merr := egress.MergePolicyMediaKeys(cfg.PolicyPath, map[string]string{
+			"media_python":    venvPython,
+			"media_script":    scriptPath,
+			"media_model_dir": *modelDir,
+		})
+		if merr != nil {
+			fmt.Fprintf(os.Stderr, "[egress-guard] update policy %s: %v\n", cfg.PolicyPath, merr)
+			return egress.ExitIncomplete
+		}
+		if updated {
+			fmt.Printf("Updated %s with media helper settings.\n", cfg.PolicyPath)
+		} else {
+			fmt.Printf("Policy %s already has media helper keys configured.\n", cfg.PolicyPath)
+		}
+	}
+
+	fmt.Printf("\nOptional: for ~150ms warm latency instead of ~624ms one-shot cold starts, run the persistent UDS daemon:\n")
+	fmt.Printf("  %s %s --model-dir %s --threads %d --serve-uds \"${XDG_RUNTIME_DIR:-/tmp}/egress-guard/media.sock\"\n", venvPython, scriptPath, *modelDir, *threads)
+	fmt.Printf("  (then set media_socket in %s)\n\n", cfg.PolicyPath)
+	fmt.Println("Running `egress-guard doctor-check` to verify end-to-end...")
+	return cmdDoctorCheck()
 }
 
 func main() {
@@ -472,6 +698,8 @@ func main() {
 		code = cmdAllow(os.Args[2:])
 	case "unquarantine":
 		code = cmdUnquarantine(os.Args[2:])
+	case "setup-media":
+		code = cmdSetupMedia(os.Args[2:])
 	case "doctor-check":
 		code = cmdDoctorCheck()
 	case "version", "--version", "-v":

@@ -1,0 +1,20 @@
+[Unit]
+Description=egress-guard offline CPU media OCR and barcode sidecar
+After=default.target
+
+[Service]
+Type=simple
+Environment=CUDA_VISIBLE_DEVICES=
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=MODELSCOPE_OFFLINE=1
+ExecStart=%h/.local/share/egress-guard/media-venv/bin/python %h/.local/share/egress-guard/media/egress_media.py --model-dir %h/.cache/egress-guard/models/ppocrv6-tiny --threads 4 --serve-uds %t/egress-guard/media.sock
+Restart=on-failure
+RestartSec=2
+MemoryMax=512M
+CPUQuota=400%
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

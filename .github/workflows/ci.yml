@@ -27,3 +27,22 @@ jobs:
           "${BIN}" version
           "${BIN}" doctor-check
           "${BIN}" scan --profile public-strict --strict-paths .
+
+  media-setup-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install poppler-utils (pdftotext + pdftoppm)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+      - name: Build & Verify setup-media + 4-Fixture doctor-check
+        run: |
+          BIN="${RUNNER_TEMP}/egress-guard"
+          CGO_ENABLED=0 go build -trimpath -o "${BIN}" ./cmd/egress-guard
+          "${BIN}" setup-media --threads 2
+          "${BIN}" doctor-check
