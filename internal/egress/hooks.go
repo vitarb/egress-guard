@@ -487,11 +487,197 @@ func isContainerReadingCmd(cmdBase string) bool {
 	return false
 }
 
+// parseArchiveCmd classifies archive CLI invocations so list/test-only commands
+// (zipinfo, unzip -l/-v/-t/-Z, tar -t/--list) skip content decompression, and
+// targeted extractions (unzip -p a.zip README.md, tar -xOf a.tar README.md)
+// inspect only the requested concrete members. Falls back to full-archive scan
+// on wildcards, exclude lists, or unrecognized flags.
+func parseArchiveCmd(cmdBase string, args []string) (skipContent bool, archiveIdx int, members []string) {
+	switch cmdBase {
+	case "zipinfo":
+		return true, -1, nil
+
+	case "unzip":
+		hasListOrTest := false
+		hasExtract := false
+		hasExclude := false
+		hasCaseInsensitive := false
+		archiveIdx = -1
+		sawDashDash := false
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if !sawDashDash && a == "--" {
+				sawDashDash = true
+				continue
+			}
+			if !sawDashDash && a == "-x" {
+				hasExclude = true
+				break
+			}
+			if !sawDashDash && strings.HasPrefix(a, "-") && len(a) > 1 {
+				if strings.HasPrefix(a, "--") {
+					continue
+				}
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 'd', 'P', 'O', 'I':
+						if j == len(a)-1 {
+							i++ // value is in the next arg
+						}
+						j = len(a) // remainder of token (if any) is the flag value
+					case 'p', 'c':
+						hasExtract = true
+					case 'l', 'v', 't', 'Z':
+						hasListOrTest = true
+					case 'C':
+						hasCaseInsensitive = true
+					}
+				}
+				continue
+			}
+			if archiveIdx < 0 {
+				archiveIdx = i
+			} else {
+				members = append(members, a)
+			}
+		}
+		if hasListOrTest && !hasExtract {
+			return true, -1, nil
+		}
+		if archiveIdx < 0 || len(members) == 0 || hasExclude || hasCaseInsensitive {
+			return false, archiveIdx, nil
+		}
+		for _, m := range members {
+			if m == "" || strings.HasPrefix(m, "-") || strings.ContainsAny(m, "*?[\\") {
+				return false, archiveIdx, nil
+			}
+		}
+		return false, archiveIdx, members
+
+	case "tar":
+		hasList := false
+		hasExtract := false
+		unsafeFilter := false
+		archiveIdx = -1
+		sawDashDash := false
+		isTarBSDCluster := func(s string) bool {
+			if len(s) == 0 || strings.ContainsAny(s, "/.=") {
+				return false
+			}
+			for j := 0; j < len(s); j++ {
+				c := s[j]
+				if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+					return false
+				}
+			}
+			return true
+		}
+		parseShortCluster := func(cluster string, i *int) {
+			for j := 0; j < len(cluster); j++ {
+				switch cluster[j] {
+				case 't':
+					hasList = true
+				case 'x', 'O':
+					hasExtract = true
+				case 'f':
+					if j == len(cluster)-1 && *i+1 < len(args) {
+						archiveIdx = *i + 1
+						*i++
+					} else {
+						// Attached value (e.g. -farchive.tar): fall back conservatively.
+						archiveIdx = -1
+						unsafeFilter = true
+					}
+					return
+				case 'T', 'X':
+					unsafeFilter = true
+					if j == len(cluster)-1 {
+						*i++
+					}
+					return
+				case 'C', 'I', 'b', 'V', 'g', 'L', 'K', 'N', 'H':
+					if j == len(cluster)-1 {
+						*i++
+					}
+					return
+				}
+			}
+		}
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if i == 0 && !strings.HasPrefix(a, "-") && len(args) >= 2 && isTarBSDCluster(a) {
+				parseShortCluster(a, &i)
+				continue
+			}
+			if !sawDashDash && a == "--" {
+				sawDashDash = true
+				continue
+			}
+			if !sawDashDash && strings.HasPrefix(a, "--") {
+				switch {
+				case a == "--list":
+					hasList = true
+				case a == "--extract" || a == "--get" || a == "--to-stdout" || a == "--to-command" || strings.HasPrefix(a, "--to-command="):
+					hasExtract = true
+				case a == "--file":
+					if i+1 < len(args) {
+						archiveIdx = i + 1
+						i++
+					}
+				case strings.HasPrefix(a, "--file="):
+					archiveIdx = i
+				case a == "--directory":
+					i++
+				case strings.HasPrefix(a, "--directory="):
+				case a == "--gzip" || a == "--gunzip" || a == "--ungzip" || a == "--bzip2" || a == "--xz" || a == "--zstd" ||
+					a == "--verbose" || a == "--preserve-permissions" || a == "--same-owner" || a == "--no-same-owner" || a == "--keep-old-files":
+				default:
+					unsafeFilter = true
+				}
+				continue
+			}
+			if !sawDashDash && strings.HasPrefix(a, "-") && len(a) > 1 {
+				parseShortCluster(a[1:], &i)
+				continue
+			}
+			members = append(members, a)
+		}
+		if hasList && !hasExtract {
+			return true, -1, nil
+		}
+		if !hasExtract || archiveIdx < 0 || len(members) == 0 || unsafeFilter {
+			return false, -1, nil
+		}
+		for _, m := range members {
+			if m == "" || strings.HasPrefix(m, "-") || strings.ContainsAny(m, "*?[\\") {
+				return false, archiveIdx, nil
+			}
+		}
+		return false, archiveIdx, members
+
+	default:
+		return false, -1, nil
+	}
+}
+
+func containerDedupKey(canonicalPath string, members []string) string {
+	norm := normalizeArchiveMembers(members)
+	if len(norm) == 0 {
+		return canonicalPath + "\x00*"
+	}
+	slices.Sort(norm)
+	return canonicalPath + "\x00" + strings.Join(norm, "\x00")
+}
+
 // inspectContainerOrMediaFile runs a bounded container, document, or image inspection during PreToolUse.
 // Go owns all file access: resolves canonical target via EvalSymlinks (preventing workspace->Downloads
 // symlink escapes), verifies regular file and 16 MiB cap on the opened fd, and propagates the single
 // hook-level deadline ctx.
 func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, resolved string, checkMagic bool, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
+	e.inspectContainerOrMediaFileMembers(ctx, cwd, resolved, checkMagic, nil, dedup, blocked, incomplete, incompleteReason)
+}
+
+func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, resolved string, checkMagic bool, archiveMembers []string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
 	isContExt := isContainerFileExt(resolved)
 	isImgExt := isImageFileExt(resolved)
 	if !isContExt && !isImgExt && !checkMagic {
@@ -507,6 +693,30 @@ func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, resolved 
 	if canonicalPath != diskPath {
 		if pf := e.ScanPathOnly(cwd, canonicalPath, "", ProfileCloudSession); len(pf) > 0 {
 			*blocked = append(*blocked, pf...)
+			return
+		}
+	}
+
+	fullKey := containerDedupKey(canonicalPath, nil)
+	cacheKey := containerDedupKey(canonicalPath, archiveMembers)
+	applyCached := func(entry containerCacheEntry) {
+		if len(entry.blocked) > 0 {
+			*blocked = append(*blocked, entry.blocked...)
+		}
+		if entry.incomplete {
+			*incomplete = true
+			if *incompleteReason == "" {
+				*incompleteReason = entry.incompleteReason
+			}
+		}
+	}
+	if cached, ok := dedup.getContainer(fullKey); ok {
+		applyCached(cached)
+		return
+	}
+	if cacheKey != fullKey {
+		if cached, ok := dedup.getContainer(cacheKey); ok {
+			applyCached(cached)
 			return
 		}
 	}
@@ -534,14 +744,18 @@ func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, resolved 
 
 	inSensitiveDir := e.isCanonicalInSensitiveMediaDir(canonicalPath)
 	if info.Size() > maxContainerExpandedSize {
+		reason := "Blocked by egress-guard: document/media file exceeds 16 MiB pre-read inspection cap."
 		*incomplete = true
-		*incompleteReason = "Blocked by egress-guard: document/media file exceeds 16 MiB pre-read inspection cap."
+		*incompleteReason = reason
+		dedup.putContainer(cacheKey, containerCacheEntry{incomplete: true, incompleteReason: reason})
 		return
 	}
 	data, rerr := io.ReadAll(io.LimitReader(f, maxContainerExpandedSize+1))
 	if rerr != nil || int64(len(data)) > maxContainerExpandedSize {
+		reason := "Blocked by egress-guard: unreadable or oversized document/media file during pre-read inspection."
 		*incomplete = true
-		*incompleteReason = "Blocked by egress-guard: unreadable or oversized document/media file during pre-read inspection."
+		*incompleteReason = reason
+		dedup.putContainer(cacheKey, containerCacheEntry{incomplete: true, incompleteReason: reason})
 		return
 	}
 
@@ -552,31 +766,40 @@ func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, resolved 
 	}
 
 	cres, serr := e.ScanContent(ctx, data, cwd, resolved, "", ScanOptions{
-		Profile:       ProfileCloudSession,
-		RepoRoot:      cwd,
-		ScanMedia:     true,
-		RequireMedia:  inSensitiveDir,
-		MediaImageCap: 6,
-		OCRPDFPages:   0,
-		MediaDedup:    dedup,
+		Profile:        ProfileCloudSession,
+		RepoRoot:       cwd,
+		ScanMedia:      true,
+		RequireMedia:   inSensitiveDir,
+		MediaImageCap:  6,
+		OCRPDFPages:    0,
+		ArchiveMembers: archiveMembers,
+		MediaDedup:     dedup,
 	})
 	if serr != nil {
+		reason := "Blocked by egress-guard: document/media inspection failed."
 		*incomplete = true
-		*incompleteReason = "Blocked by egress-guard: document/media inspection failed."
+		*incompleteReason = reason
 		return
 	}
+	var entry containerCacheEntry
 	for _, x := range cres.Findings {
 		if x.Action == ActionBlock && !x.Advisory {
+			entry.blocked = append(entry.blocked, x)
 			*blocked = append(*blocked, x)
 		}
 	}
 	if cres.Incomplete {
+		entry.incomplete = true
 		*incomplete = true
 		if len(cres.Warnings) > 0 {
-			*incompleteReason = "Incomplete document/media inspection: " + cres.Warnings[0]
+			entry.incompleteReason = "Incomplete document/media inspection: " + cres.Warnings[0]
 		} else {
-			*incompleteReason = "Incomplete document/media inspection; explicit confirmation required."
+			entry.incompleteReason = "Incomplete document/media inspection; explicit confirmation required."
 		}
+		*incompleteReason = entry.incompleteReason
+	}
+	if ctx.Err() == nil {
+		dedup.putContainer(cacheKey, entry)
 	}
 }
 
@@ -895,7 +1118,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		})
 	}
 
-	checkPath := func(path string, checkContainers bool) {
+	checkPath := func(path string, checkContainers bool, archiveMembers []string) {
 		if isGuardStatePath(path) {
 			addShellBlock("shell.guard-tamper", "Agent shell command may not access egress-guard state", path)
 			return
@@ -909,7 +1132,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			return
 		}
 		if checkContainers {
-			e.inspectContainerOrMediaFile(ctx, cwd, resolved, true, dedup, blocked, incomplete, incompleteReason)
+			e.inspectContainerOrMediaFileMembers(ctx, cwd, resolved, true, archiveMembers, dedup, blocked, incomplete, incompleteReason)
 		}
 		if reAmbiguousConfigAccess.MatchString(resolved) {
 			*ambiguous = true
@@ -917,7 +1140,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		}
 	}
 
-	checkFileArg := func(rawArg string, checkContainers, expandGlob bool) {
+	checkFileArg := func(rawArg string, checkContainers, expandGlob bool, archiveMembers []string) {
 		rawArg = strings.TrimSpace(rawArg)
 		if rawArg == "" || isURLString(rawArg) {
 			return
@@ -931,7 +1154,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		for _, expanded := range expandSimpleBraces(rawArg) {
 			sensitive, desc := matchesSensitiveGlob(expanded, e.Cfg.Policy.ExtraSensitiveFileGlobs)
 			if !sensitive {
-				checkPath(expanded, checkContainers)
+				checkPath(expanded, checkContainers, archiveMembers)
 				continue
 			}
 			var paths []string
@@ -947,7 +1170,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 					addShellBlock("shell.sensitive-glob", desc, expanded)
 					return
 				}
-				checkPath(path, checkContainers)
+				checkPath(path, checkContainers, archiveMembers)
 				if len(*blocked) > 0 {
 					return
 				}
@@ -972,7 +1195,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			if n.Word != nil {
 				// Only inspect container contents on input redirects (< / <>), never output redirects (> / >>).
 				isInputRedir := n.Op == syntax.RdrIn || n.Op == syntax.RdrInOut
-				checkFileArg(evalShellWord(n.Word), isInputRedir, false)
+				checkFileArg(evalShellWord(n.Word), isInputRedir, false, nil)
 			}
 			if n.Hdoc != nil {
 				return false
@@ -1036,7 +1259,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 								for _, a := range ce.Args[startIdx:] {
 									wStr := evalShellWord(a)
 									if !strings.HasPrefix(wStr, "-") {
-										checkFileArg(wStr, true, false)
+										checkFileArg(wStr, true, false, nil)
 									}
 								}
 							}
@@ -1122,7 +1345,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 						}
 						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
 							if len(m) >= 2 {
-								checkFileArg(m[1], true, false)
+								checkFileArg(m[1], true, false, nil)
 							}
 						}
 					}
@@ -1152,6 +1375,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			findNames := cmdBase == "find" && !slices.ContainsFunc(args, func(s string) bool {
 				return strings.HasPrefix(s, "-exec") || strings.HasPrefix(s, "-ok") || s == "-delete"
 			})
+			archiveSkipContent, archiveIdx, archiveMembers := parseArchiveCmd(cmdBase, args)
 			prevFlag := ""
 			for i, a := range args {
 				if strings.HasPrefix(a, "-") && !strings.Contains(a, "=") {
@@ -1175,7 +1399,17 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 				}
 				prevFlag = ""
 				knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(a) || strings.HasPrefix(a, "~/")
-				checkFileArg(a, isContainerReadingCmd(cmdBase), knownDir && word.Lit() == a)
+				checkContainers := isContainerReadingCmd(cmdBase) && !archiveSkipContent
+				var memberFilter []string
+				if checkContainers && archiveIdx >= 0 {
+					if i == archiveIdx {
+						memberFilter = archiveMembers
+					} else if len(archiveMembers) > 0 {
+						// Member operands of unzip/tar name archive entries rather than disk containers.
+						checkContainers = false
+					}
+				}
+				checkFileArg(a, checkContainers, knownDir && word.Lit() == a, memberFilter)
 			}
 		}
 		return true
@@ -1317,7 +1551,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		if payload.HookEventName == "PreToolUse" {
 			return json.Marshal(map[string]any{"decision": "allow"})
 		}
@@ -1405,7 +1639,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 
 // HandleClaudeHook processes Claude Code hook stdin JSON (UserPromptSubmit, PreToolUse, PostToolUse).
 func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		return []byte("{}"), nil
 	}
 	var payload struct {
@@ -1547,7 +1781,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 
 // HandleCodexHook processes Codex 0.179+ hook stdin JSON (UserPromptSubmit, PreToolUse, PostToolUse).
 func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		return []byte("{}"), nil
 	}
 	var payload struct {
@@ -1676,7 +1910,7 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 }
 
 func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookResponse {
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		return PiHookResponse{Decision: "allow"}
 	}
 	harnessTag := strings.ToLower(strings.ReplaceAll(harness, " ", "-"))

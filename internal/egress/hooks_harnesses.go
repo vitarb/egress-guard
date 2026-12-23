@@ -75,7 +75,7 @@ func anyToArgMap(v any, fallbackKey string) map[string]any {
 // Strictly emits JSON on stdout (no plain text) per Gemini CLI's hook protocol.
 func (e *Engine) HandleGeminiHook(raw []byte) ([]byte, error) {
 	allowJSON := []byte(`{"decision":"allow"}`)
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		return allowJSON, nil
 	}
 
@@ -138,7 +138,7 @@ func (e *Engine) HandleGeminiHook(raw []byte) ([]byte, error) {
 // beforeSubmitPrompt, beforeShellExecution, beforeReadFile, beforeMCPExecution,
 // preToolUse, and postToolUse.
 func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		return []byte(`{"continue":true,"permission":"allow"}`), nil
 	}
 
@@ -318,7 +318,7 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 // (exitCode, stderrMessage). Per Cascade's hook contract, exit code 0 allows
 // execution and exit code 2 blocks with the stderr message shown in chat.
 func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
-	if isHookDisabled() {
+	if e.isHookBypassed() {
 		return 0, ""
 	}
 

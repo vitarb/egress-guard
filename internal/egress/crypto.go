@@ -485,20 +485,22 @@ func validateEd25519KeypairJSON(raw string) ([]byte, bool) {
 
 func scanCryptoRules(cfg *Config, text string, profile Profile, add func(ruleID, category, desc string, action Action, offset int, raw string)) {
 	// 1. SLIP-132 / BIP-32 extended private and public keys.
-	for _, loc := range reExtKeyCand.FindAllStringIndex(text, -1) {
-		cand := text[loc[0]:loc[1]]
-		valid, isPriv := validateExtendedKey(cand)
-		if !valid {
-			continue
-		}
-		if isPriv {
-			add("crypto.extended-private-key", "secret", "BIP-32/SLIP-132 extended private key", ActionBlock, loc[0], cand)
-		} else {
-			act := ActionBlock
-			if profile == ProfileGitPrivate {
-				act = ActionWarn
+	if strings.Contains(text, "prv") || strings.Contains(text, "pub") {
+		for _, loc := range reExtKeyCand.FindAllStringIndex(text, -1) {
+			cand := text[loc[0]:loc[1]]
+			valid, isPriv := validateExtendedKey(cand)
+			if !valid {
+				continue
 			}
-			add("crypto.extended-public-key", "pii", "BIP-32/SLIP-132 extended public key (wallet privacy)", act, loc[0], cand)
+			if isPriv {
+				add("crypto.extended-private-key", "secret", "BIP-32/SLIP-132 extended private key", ActionBlock, loc[0], cand)
+			} else {
+				act := ActionBlock
+				if profile == ProfileGitPrivate {
+					act = ActionWarn
+				}
+				add("crypto.extended-public-key", "pii", "BIP-32/SLIP-132 extended public key (wallet privacy)", act, loc[0], cand)
+			}
 		}
 	}
 
@@ -515,10 +517,12 @@ func scanCryptoRules(cfg *Config, text string, profile Profile, add func(ruleID,
 	if cfg.BlockCryptoAddressesEnabled() && (profile == ProfileCloudSession || profile == ProfilePublicStrict) {
 		addrAction = ActionBlock
 	}
-	for _, loc := range reBTCBech32.FindAllStringIndex(text, -1) {
-		cand := text[loc[0]:loc[1]]
-		if validateBTCBech32Address(cand) {
-			add("crypto.btc-address", "pii", "Bitcoin SegWit/Taproot address", addrAction, loc[0], strings.ToLower(cand))
+	if strings.Contains(text, "bc1") || strings.Contains(text, "BC1") {
+		for _, loc := range reBTCBech32.FindAllStringIndex(text, -1) {
+			cand := text[loc[0]:loc[1]]
+			if validateBTCBech32Address(cand) {
+				add("crypto.btc-address", "pii", "Bitcoin SegWit/Taproot address", addrAction, loc[0], strings.ToLower(cand))
+			}
 		}
 	}
 	for _, loc := range reBTCLegacy.FindAllStringIndex(text, -1) {

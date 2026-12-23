@@ -626,7 +626,8 @@ func isGuardStatePath(arg string) bool {
 	low := strings.ToLower(filepath.ToSlash(arg))
 	return strings.Contains(low, "/egress-grounded") || strings.HasSuffix(low, "egress-grounded") ||
 		strings.Contains(low, "/agy-tainted") || strings.HasSuffix(low, "agy-tainted") ||
-		strings.Contains(low, "/claude-tainted") || strings.HasSuffix(low, "claude-tainted")
+		strings.Contains(low, "/claude-tainted") || strings.HasSuffix(low, "claude-tainted") ||
+		(strings.Contains(low, "egress-guard") && strings.Contains(low, "paused.json"))
 }
 
 func isGuardTamperSubcmd(cmdBase string, args []string) bool {
@@ -634,10 +635,94 @@ func isGuardTamperSubcmd(cmdBase string, args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "unlock", "allow", "unquarantine", "unground":
+	case "unlock", "allow", "unquarantine", "unground", "pause", "resume", "disable", "enable":
 		return true
 	}
 	return false
+}
+
+// PauseState persists an operator-controlled pause/disable marker for coding-agent hooks.
+// Intentionally ignored by Git hooks (pre-commit, commit-msg, pre-push) and CLI scans.
+type PauseState struct {
+	Paused    bool   `json:"paused"`
+	PausedAt  string `json:"paused_at,omitempty"`
+	ExpiresAt string `json:"expires_at,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func (e *Engine) pauseStatePath() string {
+	if e == nil || e.Cfg == nil || strings.TrimSpace(e.Cfg.CacheDir) == "" {
+		return ""
+	}
+	return filepath.Join(e.Cfg.CacheDir, "paused.json")
+}
+
+// GetPauseState returns the current operator pause state, auto-clearing expired timed pauses.
+func (e *Engine) GetPauseState() PauseState {
+	p := e.pauseStatePath()
+	if p == "" {
+		return PauseState{}
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return PauseState{}
+	}
+	var st PauseState
+	if err := json.Unmarshal(data, &st); err != nil || !st.Paused {
+		return PauseState{}
+	}
+	if strings.TrimSpace(st.ExpiresAt) != "" {
+		exp, perr := time.Parse(time.RFC3339, strings.TrimSpace(st.ExpiresAt))
+		if perr != nil || !time.Now().UTC().Before(exp) {
+			_ = os.Remove(p)
+			return PauseState{}
+		}
+	}
+	return st
+}
+
+// SetPaused persists an operator pause marker (duration <= 0 means paused until resumed).
+func (e *Engine) SetPaused(duration time.Duration, reason string) (PauseState, error) {
+	p := e.pauseStatePath()
+	if p == "" {
+		return PauseState{}, fmt.Errorf("cache directory unavailable")
+	}
+	now := time.Now().UTC()
+	st := PauseState{
+		Paused:   true,
+		PausedAt: now.Format(time.RFC3339),
+		Reason:   strings.TrimSpace(reason),
+	}
+	if duration > 0 {
+		st.ExpiresAt = now.Add(duration).Format(time.RFC3339)
+	}
+	writeJSONAtomic(p, st)
+	if _, err := os.Stat(p); err != nil {
+		return PauseState{}, err
+	}
+	return st, nil
+}
+
+// ClearPaused removes any active operator pause marker.
+func (e *Engine) ClearPaused() error {
+	p := e.pauseStatePath()
+	if p == "" {
+		return nil
+	}
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// isHookBypassed returns true when coding-agent hooks are explicitly bypassed via
+// EGRESS_GUARD_DISABLED=1 or an active operator pause marker (`egress-guard pause`).
+// Intentionally NOT honored by git-hook or scan.
+func (e *Engine) isHookBypassed() bool {
+	if isHookDisabled() {
+		return true
+	}
+	return e != nil && e.GetPauseState().Paused
 }
 
 // inspectAndEnforceHarnessTool centralizes outbound-grounding checks, tool inspection,

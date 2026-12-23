@@ -432,3 +432,155 @@ func TestDeepSeekV02ContainerAndShellHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestArchiveListingTargetedMembersAndHookDedup(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+	tok := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+
+	td := t.TempDir()
+
+	// 1. Clean >16 MiB expanded dataset ZIP (including a >4 MiB member) and clean >4 MiB .tar.gz.
+	// Use a 4.5 MiB member (>4 MiB default per-entry cap, <=16 MiB total cap) so targeted scans stay fast under -race.
+	largeClean := bytes.Repeat([]byte("col1,col2,col3\n1,2,3\n"), 225*1024) // ~4.7 MiB
+	largeSecret := append(append([]byte{}, largeClean...), []byte("\ntoken="+tok+"\n")...)
+	bigPad := bytes.Repeat([]byte("a"), 6*1024*1024)
+	datasetZip := filepath.Join(td, "dataset.zip")
+	if err := os.WriteFile(datasetZip, buildTestZIP(t, map[string][]byte{
+		"README.md":     []byte("# Public dataset\n"),
+		"roster.csv":    []byte("id,name\n1,alpha\n"),
+		"answers.csv":   largeClean,
+		"raw_a.jsonl":   bigPad,
+		"raw_b.jsonl":   bigPad,
+		"sub/clean.txt": []byte("ok\n"),
+	}, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	datasetTgz := filepath.Join(td, "dataset.tar.gz")
+	if err := os.WriteFile(datasetTgz, buildTestTarGz(t, map[string][]byte{
+		"README.md": []byte("# Public tar dataset\n"),
+		"big.csv":   largeClean,
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Normal-sized archives containing secrets/sensitive paths so full scans deterministically deny (not cap out).
+	secretZip := filepath.Join(td, "secret_bundle.zip")
+	if err := os.WriteFile(secretZip, buildTestZIP(t, map[string][]byte{
+		"README.md":      []byte("# Docs\n"),
+		"secret.txt":     []byte("GH=" + tok + "\n"),
+		"big_secret.csv": largeSecret,
+		"sub/clean.txt":  []byte("ok\n"),
+		"sub/.env":       []byte("API_KEY=1\n"),
+	}, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	secretTgz := filepath.Join(td, "secret_bundle.tar.gz")
+	if err := os.WriteFile(secretTgz, buildTestTarGz(t, map[string][]byte{
+		"README.md":  []byte("# Docs\n"),
+		"secret.txt": []byte("GH=" + tok + "\n"),
+	}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(cmd, want string) {
+		t.Helper()
+		dec, reason, _ := eng.inspectToolInvocation(td, "Bash", map[string]any{"command": cmd})
+		if dec != want {
+			t.Errorf("%q: got %s (%s), want %s", cmd, dec, reason, want)
+		}
+	}
+
+	// Metadata-only archive listing/test commands must NOT decompress or trip expansion caps.
+	for _, cmd := range []string{
+		"unzip -l " + datasetZip + " | head -80",
+		"unzip -lv " + datasetZip,
+		"unzip -tq " + datasetZip,
+		"unzip -Z " + datasetZip,
+		"zipinfo " + datasetZip,
+		"tar -tf " + datasetTgz,
+		"tar -tzf " + datasetTgz,
+		"tar tf " + datasetTgz,
+		"tar --list -f " + datasetTgz,
+	} {
+		check(cmd, "allow")
+	}
+
+	// Targeted member extraction allows clean small AND >4 MiB (<=16 MiB) members even in >16 MiB archives.
+	for _, cmd := range []string{
+		"unzip -p " + datasetZip + " README.md; unzip -p " + datasetZip + " roster.csv",
+		"unzip -p " + datasetZip + " ./README.md; unzip -p " + datasetZip + " README.md",
+		"unzip -p " + datasetZip + " sub/clean.txt",
+		"unzip -d /tmp/out " + datasetZip + " README.md",
+		"tar -xOzf " + datasetTgz + " README.md",
+		"tar -x --file=" + datasetTgz + " -O README.md",
+	} {
+		check(cmd, "allow")
+	}
+
+	// Targeted >4 MiB (<=16 MiB) members: use unbounded context so -race instrumentation overhead
+	// doesn't race the 3.5s hookInspectTimeout while still testing the exact PreToolUse path.
+	for _, cmd := range []string{
+		"unzip -p " + datasetZip + " README.md; unzip -p " + datasetZip + " roster.csv; unzip -p " + datasetZip + " answers.csv | head -3",
+		"tar -xOzf " + datasetTgz + " big.csv | head -3",
+	} {
+		dec, reason, _ := eng.inspectToolInvocationWithContext(context.Background(), td, "Bash", map[string]any{"command": cmd}, newMediaDedupCache())
+		if dec != "allow" {
+			t.Errorf("%q: got %s (%s), want allow", cmd, dec, reason)
+		}
+	}
+
+	// Full extraction of >16 MiB archive still reports incomplete (expansion cap intact).
+	check("unzip "+datasetZip, "incomplete")
+
+	// Security invariants: secrets (including past 4 MiB in targeted member), sensitive paths,
+	// wildcards, exclude lists, and extract+list combos MUST deny.
+	for _, cmd := range []string{
+		"unzip -p " + secretZip + " secret.txt",
+		"unzip -p " + secretZip + " sub",
+		"unzip -p " + secretZip + " sub/.env",
+		"unzip -p " + secretZip + " '*.txt'",
+		"unzip -p " + secretZip + " -x README.md",
+		"unzip -lp " + secretZip,
+		"unzip " + secretZip,
+		"tar -xOzf " + secretTgz + " secret.txt",
+		"tar -txzf " + secretTgz,
+		"tar -xzf " + secretTgz,
+	} {
+		check(cmd, "deny")
+	}
+	if dec, reason, _ := eng.inspectToolInvocationWithContext(context.Background(), td, "Bash", map[string]any{"command": "unzip -p " + secretZip + " big_secret.csv"}, newMediaDedupCache()); dec != "deny" {
+		t.Errorf("big_secret.csv targeted read expected deny, got %s (%s)", dec, reason)
+	}
+
+	// Encrypted ZIP with one encrypted member: targeted clean read allows; reading encrypted member or full unzip blocks.
+	var mixBuf bytes.Buffer
+	zw := zip.NewWriter(&mixBuf)
+	wClean, err := zw.CreateHeader(&zip.FileHeader{Name: "README.md", Method: zip.Deflate})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wClean.Write([]byte("hello\n"))
+	wEnc, err := zw.CreateHeader(&zip.FileHeader{Name: "vault.txt", Method: zip.Deflate, Flags: 0x1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wEnc.Write([]byte("ciphertext"))
+	_ = zw.Close()
+	mixZip := filepath.Join(td, "mixed.zip")
+	if err := os.WriteFile(mixZip, mixBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("unzip -p "+mixZip+" README.md", "allow")
+	check("unzip -p "+mixZip+" vault.txt", "incomplete")
+	check("unzip "+mixZip, "incomplete")
+
+	// Creating a tar archive from a secret ZIP must still scan the input container.
+	secretOnlyZip := filepath.Join(td, "in_secret.zip")
+	if err := os.WriteFile(secretOnlyZip, buildTestZIP(t, map[string][]byte{"a.txt": []byte("GH=" + tok + "\n")}, false), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("tar -cf "+filepath.Join(td, "out.tar")+" "+secretOnlyZip, "deny")
+}

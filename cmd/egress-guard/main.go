@@ -29,6 +29,8 @@ Usage:
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
   egress-guard unlock [--list | --json | --all | [--harness NAME] [--mode quarantined|grounded] <session-id>]
+  egress-guard pause [--for DURATION] [--status] [--json]
+  egress-guard resume
   egress-guard events [-n N] [--json] [--clear]
   egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
@@ -446,6 +448,88 @@ func cmdUnlock(args []string) int {
 	return 0
 }
 
+func cmdPause(args []string) int {
+	fs := flag.NewFlagSet("pause", flag.ContinueOnError)
+	durStr := fs.String("for", "", "Optional auto-resume duration (e.g. 15m, 1h); omit to pause until resumed")
+	statusOnly := fs.Bool("status", false, "Print current pause state without changing it")
+	asJSON := fs.Bool("json", false, "Emit pause state as JSON")
+	reason := fs.String("reason", "", "Optional operator note")
+	if err := fs.Parse(args); err != nil {
+		return egress.ExitIncomplete
+	}
+	cfg, err := egress.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	eng := egress.NewEngine(cfg)
+
+	emit := func(st egress.PauseState) int {
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(st)
+			return 0
+		}
+		if !st.Paused {
+			fmt.Println("Egress Guard agent hooks are active.")
+			return 0
+		}
+		if st.ExpiresAt != "" {
+			fmt.Printf("Egress Guard agent hooks paused until %s (Git hooks remain active).\n", st.ExpiresAt)
+		} else {
+			fmt.Println("Egress Guard agent hooks disabled until resumed (Git hooks remain active).")
+		}
+		return 0
+	}
+
+	if *statusOnly {
+		return emit(eng.GetPauseState())
+	}
+
+	var dur time.Duration
+	if strings.TrimSpace(*durStr) != "" {
+		parsed, perr := time.ParseDuration(strings.TrimSpace(*durStr))
+		if perr != nil || parsed <= 0 {
+			fmt.Fprintf(os.Stderr, "[egress-guard] invalid --for duration %q (use e.g. 15m, 1h)\n", *durStr)
+			return egress.ExitIncomplete
+		}
+		dur = parsed
+	}
+	st, serr := eng.SetPaused(dur, *reason)
+	if serr != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] pause failed: %v\n", serr)
+		return egress.ExitIncomplete
+	}
+	return emit(st)
+}
+
+func cmdResume(args []string) int {
+	fs := flag.NewFlagSet("resume", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Emit pause state as JSON")
+	if err := fs.Parse(args); err != nil {
+		return egress.ExitIncomplete
+	}
+	cfg, err := egress.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	eng := egress.NewEngine(cfg)
+	if err := eng.ClearPaused(); err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] resume failed: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(egress.PauseState{Paused: false})
+		return 0
+	}
+	fmt.Println("Egress Guard agent hooks resumed.")
+	return 0
+}
+
 func cmdDoctorCheck() int {
 	cfg, err := egress.LoadConfig()
 	if err != nil {
@@ -840,6 +924,10 @@ func main() {
 		code = cmdAllow(os.Args[2:])
 	case "unlock":
 		code = cmdUnlock(os.Args[2:])
+	case "pause":
+		code = cmdPause(os.Args[2:])
+	case "resume":
+		code = cmdResume(os.Args[2:])
 	case "events":
 		code = cmdEvents(os.Args[2:])
 	case "setup-media":

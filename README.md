@@ -258,6 +258,7 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 
 **Operator recovery & single-session bypass:**
 - Launch any harness without egress hooks for one session: `EGRESS_GUARD_DISABLED=1 agy` (works across all supported harnesses; intentionally ignored by Git hooks — use `--no-verify` for manual Git overrides).
+- Pause or disable all coding-agent hooks temporarily via CLI (`egress-guard pause [--for 15m|1h]`, `egress-guard resume`) or directly from the Linux tray applet (Git hooks always remain active; agents cannot invoke `pause`/`resume` or touch `paused.json`).
 - Narrow overrides: `EGRESS_GUARD_NO_PRIVATE=1` skips `pii-private.toml` only.
 - **Session locks & egress circuit-breaker (`egress-guard unlock`):**
   - **Quarantined** (Antigravity / Claude Code): locks the next cloud turn when unsent transcript history still holds a blocked prompt or leaked output (start `/new` or `/clear`).
@@ -269,7 +270,8 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 
 - **Desktop notifications & retry-loop alerts:** Autonomous tool denials (`PreToolUse`/`PostToolUse`/OpenCode/Pi) and Git hook blocks fire non-blocking, strictly sanitized desktop alerts (`notify-send` on Linux, `osascript` on macOS, or custom `notify_command` receiving sanitized JSON with `window_id` for click-to-focus WM bridges). Never echoes raw secrets, commands, or full paths, suppresses duplicates with a 30s cooldown, escalates to **`critical`** urgency on 3+ blocks in the same workspace within 5 minutes, and stays silent in SSH/CI (`notify = "off"` or `EGRESS_GUARD_NO_NOTIFY=1` disables).
 - **Portable Linux system tray applet** ([egress-guard-tray.py](integrations/tray/egress-guard-tray.py), [systemd example](examples/egress-guard-tray.service.example)):
-  - 3-state shield icon (**Armed** / **Locked** / **Recent Alert**), auto-selecting GTK3 `StatusIcon` (X11/i3bar/XFCE/Polybar) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
+  - 4-state shield icon (**Armed** / **Paused** / **Locked** / **Recent Alert**), auto-selecting GTK3 `StatusIcon` (X11/i3bar/XFCE/Polybar) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
+  - Top-level **Pause / Disable Guard** submenu (`15m`, `1h`, or until re-enabled) with one-click **Resume Protection** when paused (auto-reverts on timed expiry; Git hooks stay active).
   - Groups `QUARANTINED` and `EGRESS GROUNDED` sessions with fixed-vocabulary summaries, hard menu height caps + overflow submenu (never overflows the screen), and coalesced `RECENT BLOCKS`.
   - Per-session submenu: **`Jump to Window · Workspace N`** (`i3`/`sway`/`wmctrl`) when the terminal is live, automatic **`Open Session in Terminal`** (`$TERMINAL` / standard Linux terminals) when the window is closed, and direct one-click scoped **`Unlock Egress`** / **`Clear Quarantine`**.
 

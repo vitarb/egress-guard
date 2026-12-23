@@ -2,8 +2,11 @@ package egress
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDashlessAndDotGroupedOutboundPAN(t *testing.T) {
@@ -278,5 +281,79 @@ func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
 	outLocal, _ := eng.HandleGeminiHook(pGemLocal)
 	if !strings.Contains(string(outLocal), `"allow"`) {
 		t.Fatalf("expected local read_file in grounded Gemini session to remain allowed, got %s", string(outLocal))
+	}
+}
+
+func TestPauseResumeHooksAndAntiTamper(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+	dir := t.TempDir()
+	fakeGH := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+
+	// 1. Agents cannot pause/disable egress-guard or edit paused.json.
+	for _, cmd := range []string{
+		"egress-guard pause",
+		"egress-guard pause --for 15m",
+		"egress-guard resume",
+		"touch ~/.cache/egress-guard/paused.json",
+	} {
+		dec, reason, _ := eng.inspectToolInvocation(dir, "Bash", map[string]any{"command": cmd})
+		if dec != "deny" {
+			t.Errorf("tamper cmd %q expected deny, got %s (%s)", cmd, dec, reason)
+		}
+	}
+	if dec, reason, _ := eng.inspectToolInvocation(dir, "write_file", map[string]any{"file_path": filepath.Join(cfg.CacheDir, "paused.json")}); dec != "deny" {
+		t.Fatalf("write_file on paused.json expected deny, got %s (%s)", dec, reason)
+	}
+
+	// 2. While active, Codex hook denies reading .env and ScanBytes still blocks secrets.
+	codexEnv, _ := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": dir,
+		"tool_name": "Bash", "tool_input": map[string]string{"command": "cat .env"},
+	})
+	if out, _ := eng.HandleCodexHook(codexEnv); !strings.Contains(string(out), `"deny"`) {
+		t.Fatalf("expected Codex active hook to deny cat .env, got %s", string(out))
+	}
+
+	// 3. Operator pause bypasses agent hooks (Codex, AgY, Pi/OpenCode) while CLI/Git scans remain active.
+	st, err := eng.SetPaused(15*time.Minute, "operator test")
+	if err != nil || !st.Paused || st.ExpiresAt == "" {
+		t.Fatalf("SetPaused failed: st=%+v err=%v", st, err)
+	}
+	if out, _ := eng.HandleCodexHook(codexEnv); string(out) != "{}" {
+		t.Fatalf("expected paused Codex hook to allow, got %s", string(out))
+	}
+	piResp := eng.HandlePiHook(PiHookRequest{Kind: "prompt", CWD: dir, Text: "token=" + fakeGH})
+	if piResp.Decision != "allow" {
+		t.Fatalf("expected paused Pi hook to allow, got %+v", piResp)
+	}
+	// Core scanner (used by scan & git-hook) MUST ignore pause state.
+	scanFindings, serr := eng.ScanBytes([]byte("token="+fakeGH), dir, "file.txt", "", ScanOptions{Profile: ProfilePublicStrict})
+	if serr != nil || len(scanFindings) == 0 {
+		t.Fatalf("expected ScanBytes to stay active while hooks are paused, got findings=%+v err=%v", scanFindings, serr)
+	}
+
+	// 4. Resume immediately restores enforcement.
+	if err := eng.ClearPaused(); err != nil {
+		t.Fatalf("ClearPaused failed: %v", err)
+	}
+	if eng.GetPauseState().Paused {
+		t.Fatalf("expected GetPauseState().Paused=false after ClearPaused")
+	}
+	if out, _ := eng.HandleCodexHook(codexEnv); !strings.Contains(string(out), `"deny"`) {
+		t.Fatalf("expected resumed Codex hook to deny cat .env, got %s", string(out))
+	}
+
+	// 5. Expired timed pause auto-clears on read.
+	writeJSONAtomic(filepath.Join(cfg.CacheDir, "paused.json"), PauseState{
+		Paused:    true,
+		PausedAt:  time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339),
+		ExpiresAt: time.Now().UTC().Add(-1 * time.Second).Format(time.RFC3339),
+	})
+	if eng.GetPauseState().Paused {
+		t.Fatalf("expected expired timed pause to auto-clear")
+	}
+	if _, err := os.Stat(filepath.Join(cfg.CacheDir, "paused.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected expired paused.json to be removed, err=%v", err)
 	}
 }

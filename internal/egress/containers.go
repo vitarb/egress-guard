@@ -284,6 +284,32 @@ func (e *Engine) scanContainerBytes(ctx context.Context, kind string, data []byt
 	}
 }
 
+func normalizeArchiveMembers(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, m := range raw {
+		clean := sanitizeMemberPath(m)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
+}
+
+func matchesArchiveMember(member string, targets []string) bool {
+	for _, t := range targets {
+		if member == t || strings.HasPrefix(member, t+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, relPath, commit string, opts ScanOptions, budget *containerBudget, depth int) (ContentResult, error) {
 	var res ContentResult
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
@@ -291,6 +317,12 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		res.Incomplete = true
 		res.Warnings = append(res.Warnings, fmt.Sprintf("unreadable ZIP archive: %s", relPath))
 		return res, nil
+	}
+
+	targetMembers := normalizeArchiveMembers(opts.ArchiveMembers)
+	entryCap := int64(maxContainerEntryBytes)
+	if len(targetMembers) > 0 {
+		entryCap = int64(maxContainerExpandedSize)
 	}
 
 	isOffice := isOfficeArchiveExt(relPath)
@@ -313,13 +345,16 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		if f.FileInfo().IsDir() {
 			continue
 		}
+		member := sanitizeMemberPath(f.Name)
+		if len(targetMembers) > 0 && !matchesArchiveMember(member, targetMembers) {
+			continue
+		}
 		if !budget.takeMember() {
 			res.Incomplete = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive member cap (%d) exceeded: %s", maxContainerMembers, relPath))
 			break
 		}
 
-		member := sanitizeMemberPath(f.Name)
 		memberLoc := relPath + "::" + member
 
 		// Always check member filename policy (catches .env, id_ed25519, wallet.dat inside archives).
@@ -341,7 +376,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 			res.Warnings = append(res.Warnings, fmt.Sprintf("unreadable archive entry in %s", relPath))
 			continue
 		}
-		entryBytes, truncated, rerr := budget.readBounded(rc, maxContainerEntryBytes)
+		entryBytes, truncated, rerr := budget.readBounded(rc, entryCap)
 		_ = rc.Close()
 		if rerr != nil {
 			res.Incomplete = true
@@ -367,6 +402,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 			if strings.TrimSpace(extracted) != "" {
 				childOpts := opts
 				childOpts.TreatAsText = true
+				childOpts.ArchiveMembers = nil
 				child, cerr := e.scanContentWithBudget(ctx, []byte(extracted), repoRoot, memberLoc, commit, childOpts, budget, depth+1)
 				if cerr != nil {
 					return res, cerr
@@ -376,6 +412,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 			// Also scan raw XML bytes so secrets hidden in XML attributes/hyperlinks (e.g. w:val, Target) are caught.
 			rawOpts := opts
 			rawOpts.TreatAsText = true
+			rawOpts.ArchiveMembers = nil
 			rawChild, cerr := e.scanContentWithBudget(ctx, entryBytes, repoRoot, memberLoc, commit, rawOpts, budget, depth+1)
 			if cerr != nil {
 				return res, cerr
@@ -386,6 +423,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 
 		childOpts := opts
 		childOpts.TreatAsText = false
+		childOpts.ArchiveMembers = nil
 		child, cerr := e.scanContentWithBudget(ctx, entryBytes, repoRoot, memberLoc, commit, childOpts, budget, depth+1)
 		if cerr != nil {
 			return res, cerr
@@ -435,6 +473,11 @@ func (e *Engine) scanGZIPContainer(ctx context.Context, data []byte, repoRoot, r
 
 func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, relPath, commit string, opts ScanOptions, budget *containerBudget, depth int) (ContentResult, error) {
 	var res ContentResult
+	targetMembers := normalizeArchiveMembers(opts.ArchiveMembers)
+	entryCap := int64(maxContainerEntryBytes)
+	if len(targetMembers) > 0 {
+		entryCap = int64(maxContainerExpandedSize)
+	}
 	tr := tar.NewReader(bytes.NewReader(data))
 	for {
 		if ctx.Err() != nil {
@@ -454,13 +497,16 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		if hdr.Typeflag == tar.TypeDir {
 			continue
 		}
+		member := sanitizeMemberPath(hdr.Name)
+		if len(targetMembers) > 0 && !matchesArchiveMember(member, targetMembers) {
+			continue
+		}
 		if !budget.takeMember() {
 			res.Incomplete = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive member cap (%d) exceeded: %s", maxContainerMembers, relPath))
 			break
 		}
 
-		member := sanitizeMemberPath(hdr.Name)
 		memberLoc := relPath + "::" + member
 		for _, pf := range e.ScanPathOnly(repoRoot, member, commit, opts.Profile) {
 			pf.Location = memberLoc
@@ -478,7 +524,7 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 			continue
 		}
 
-		entryBytes, truncated, rerr := budget.readBounded(tr, maxContainerEntryBytes)
+		entryBytes, truncated, rerr := budget.readBounded(tr, entryCap)
 		if rerr != nil {
 			res.Incomplete = true
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tar entry read error in %s", relPath))
@@ -499,6 +545,7 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 		childOpts := opts
 		childOpts.TreatAsText = false
+		childOpts.ArchiveMembers = nil
 		child, cerr := e.scanContentWithBudget(ctx, entryBytes, repoRoot, memberLoc, commit, childOpts, budget, depth+1)
 		if cerr != nil {
 			return res, cerr

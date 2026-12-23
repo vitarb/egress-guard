@@ -65,13 +65,42 @@ type mediaExtractResponse struct {
 	Error           string         `json:"error,omitempty"`
 }
 
+type containerCacheEntry struct {
+	blocked          []Finding
+	incomplete       bool
+	incompleteReason string
+}
+
 type mediaDedupCache struct {
-	mu    sync.Mutex
-	items map[string]mediaExtractResponse
+	mu         sync.Mutex
+	items      map[string]mediaExtractResponse
+	containers map[string]containerCacheEntry
 }
 
 func newMediaDedupCache() *mediaDedupCache {
-	return &mediaDedupCache{items: make(map[string]mediaExtractResponse)}
+	return &mediaDedupCache{
+		items:      make(map[string]mediaExtractResponse),
+		containers: make(map[string]containerCacheEntry),
+	}
+}
+
+func (c *mediaDedupCache) getContainer(key string) (containerCacheEntry, bool) {
+	if c == nil {
+		return containerCacheEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.containers[key]
+	return v, ok
+}
+
+func (c *mediaDedupCache) putContainer(key string, entry containerCacheEntry) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.containers[key] = entry
 }
 
 // verifyOwnedSocket checks that socketPath is an owner-owned UNIX socket (no symlinks, mode 0600/0700).

@@ -24,9 +24,10 @@ type ScanOptions struct {
 	ScanMedia     bool // Enable optional CPU OCR + barcode scanning for images & scanned PDFs
 	NoMedia       bool // Explicitly disable media OCR even on direct image targets
 	RequireMedia  bool // Mark Incomplete if ScanMedia is requested but media helper is unavailable
-	MediaImageCap int  // Optional cap on images inspected per scan invocation
-	OCRPDFPages   int  // Optional explicit cap of PDF pages to rasterize via OCR
-	MediaDedup    *mediaDedupCache
+	MediaImageCap  int      // Optional cap on images inspected per scan invocation
+	OCRPDFPages    int      // Optional explicit cap of PDF pages to rasterize via OCR
+	ArchiveMembers []string // Optional exact archive member paths to inspect (ZIP/TAR targeted extraction)
+	MediaDedup     *mediaDedupCache
 }
 
 // BatchItem represents one named text item in `--stdin-json` batch scans.
@@ -48,6 +49,15 @@ func NewEngine(cfg *Config) *Engine {
 // ScanPathOnly checks sensitive filename policy for a path.
 func (e *Engine) ScanPathOnly(repoRoot, relPath, commit string, profile Profile) []Finding {
 	matched, ruleID, desc := IsSensitiveFilePath(relPath, e.Cfg.Policy.ExtraSensitiveFileGlobs)
+	if !matched {
+		if pausePath := e.pauseStatePath(); pausePath != "" && relPath != "" {
+			if filepath.Clean(expandUserPath(relPath)) == filepath.Clean(pausePath) {
+				matched = true
+				ruleID = "file.guard-state"
+				desc = "Protected egress-guard pause state file"
+			}
+		}
+	}
 	if !matched {
 		return nil
 	}

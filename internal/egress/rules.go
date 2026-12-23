@@ -168,6 +168,9 @@ func IsSensitiveFilePath(path string, extraGlobs []string) (bool, string, string
 	if strings.Contains(normPath, "/.config/egress-guard/") && base == "pii-private.toml" {
 		return true, "file.pii-private", "Protected private PII canary configuration"
 	}
+	if strings.Contains(normPath, "/egress-guard/") && base == "paused.json" {
+		return true, "file.guard-state", "Protected egress-guard pause state file"
+	}
 	if strings.Contains(normPath, "/.pi/agent/") && base == "auth.json" {
 		return true, "file.pi-auth", "Protected Pi provider auth.json"
 	}
@@ -842,47 +845,58 @@ func scanHardRulesOpts(cfg *Config, text, location, commit string, profile Profi
 	}
 
 	// 2. Credential-bearing database/broker URIs (all profiles -> block).
-	for _, m := range reDBURI.FindAllStringSubmatchIndex(text, -1) {
-		user := text[m[2]:m[3]]
-		pw := text[m[4]:m[5]]
-		host := text[m[6]:m[7]]
-		if isPlaceholderPassword(pw) || isLoopbackSameUserPass(host, user, pw) {
-			continue
+	if strings.Contains(text, "://") {
+		for _, m := range reDBURI.FindAllStringSubmatchIndex(text, -1) {
+			user := text[m[2]:m[3]]
+			pw := text[m[4]:m[5]]
+			host := text[m[6]:m[7]]
+			if isPlaceholderPassword(pw) || isLoopbackSameUserPass(host, user, pw) {
+				continue
+			}
+			add("secret.db-uri-password", "secret", "Database or broker URI containing embedded password", ActionBlock, m[0], text[m[0]:m[1]])
 		}
-		add("secret.db-uri-password", "secret", "Database or broker URI containing embedded password", ActionBlock, m[0], text[m[0]:m[1]])
 	}
 
 	// 2b. 2FA authenticator otpauth:// URIs (all profiles -> block) and Wi-Fi QR credentials.
-	for _, loc := range reOTPAuthURI.FindAllStringIndex(text, -1) {
-		add("secret.otpauth-uri", "secret", "2FA authenticator URI containing embedded TOTP/HOTP secret", ActionBlock, loc[0], text[loc[0]:loc[1]])
+	if strings.Contains(text, "://") && strings.Contains(text, "?") && strings.Contains(text, "=") {
+		for _, loc := range reOTPAuthURI.FindAllStringIndex(text, -1) {
+			add("secret.otpauth-uri", "secret", "2FA authenticator URI containing embedded TOTP/HOTP secret", ActionBlock, loc[0], text[loc[0]:loc[1]])
+		}
 	}
-	for _, m := range reWiFiQR.FindAllStringSubmatchIndex(text, -1) {
-		pw := strings.TrimSpace(text[m[2]:m[3]])
-		if isPlaceholderPassword(pw) {
-			continue
+	if strings.Contains(text, ";P:") || strings.Contains(text, ";p:") {
+		for _, m := range reWiFiQR.FindAllStringSubmatchIndex(text, -1) {
+			pw := strings.TrimSpace(text[m[2]:m[3]])
+			if isPlaceholderPassword(pw) {
+				continue
+			}
+			act := ActionBlock
+			if profile == ProfileGitPrivate {
+				act = ActionWarn
+			}
+			add("secret.wifi-qr", "secret", "Wi-Fi QR payload containing network password", act, m[0], text[m[0]:m[1]])
 		}
-		act := ActionBlock
-		if profile == ProfileGitPrivate {
-			act = ActionWarn
-		}
-		add("secret.wifi-qr", "secret", "Wi-Fi QR payload containing network password", act, m[0], text[m[0]:m[1]])
 	}
 
 	// 2c. Structurally validated government ID formats: ICAO-9303 TD3 passport MRZ & AAMVA PDF417 barcode.
 	{
-		rawLines := strings.Split(text, "\n")
-		for i := 0; i+1 < len(rawLines); i++ {
-			l1 := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(rawLines[i]), " ", ""))
-			l2 := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(rawLines[i+1]), " ", ""))
-			if isValidICAO9303TD3(l1, l2) {
-				act := ActionBlock
-				if profile == ProfileGitPrivate {
-					act = ActionWarn
+		if strings.Contains(text, "<") {
+			rawLines := strings.Split(text, "\n")
+			for i := 0; i+1 < len(rawLines); i++ {
+				if len(rawLines[i]) < 44 || !strings.Contains(rawLines[i], "<") {
+					continue
 				}
-				addAtLine("pii.passport-mrz", "pii", "Checksum-validated ICAO-9303 passport machine-readable zone (MRZ)", act, i+1, l1+"\n"+l2)
+				l1 := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(rawLines[i]), " ", ""))
+				l2 := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(rawLines[i+1]), " ", ""))
+				if isValidICAO9303TD3(l1, l2) {
+					act := ActionBlock
+					if profile == ProfileGitPrivate {
+						act = ActionWarn
+					}
+					addAtLine("pii.passport-mrz", "pii", "Checksum-validated ICAO-9303 passport machine-readable zone (MRZ)", act, i+1, l1+"\n"+l2)
+				}
 			}
 		}
-		if reAAMVAHeader.MatchString(text) && len(reAAMVAField.FindAllStringIndex(text, 3)) >= 2 {
+		if strings.Contains(text, "ANSI") && strings.Contains(text, "636") && reAAMVAHeader.MatchString(text) && len(reAAMVAField.FindAllStringIndex(text, 3)) >= 2 {
 			act := ActionBlock
 			if profile == ProfileGitPrivate {
 				act = ActionWarn
@@ -948,18 +962,20 @@ func scanHardRulesOpts(cfg *Config, text, location, commit string, profile Profi
 	}
 
 	// 4. Contextual US SSN (all profiles -> block).
-	for _, m := range reSSN.FindAllStringSubmatchIndex(text, -1) {
-		area := text[m[2]:m[3]]
-		group := text[m[4]:m[5]]
-		serial := text[m[6]:m[7]]
-		if area == "000" || area == "666" || strings.HasPrefix(area, "9") || group == "00" || serial == "0000" {
-			continue
+	if strings.Contains(text, "-") {
+		for _, m := range reSSN.FindAllStringSubmatchIndex(text, -1) {
+			area := text[m[2]:m[3]]
+			group := text[m[4]:m[5]]
+			serial := text[m[6]:m[7]]
+			if area == "000" || area == "666" || strings.HasPrefix(area, "9") || group == "00" || serial == "0000" {
+				continue
+			}
+			win := contextWindow(text, m[0], m[1], 120)
+			if !reSSNContext.MatchString(win) {
+				continue
+			}
+			add("pii.ssn-contextual", "pii", "Contextual US Social Security Number", ActionBlock, m[0], text[m[0]:m[1]])
 		}
-		win := contextWindow(text, m[0], m[1], 120)
-		if !reSSNContext.MatchString(win) {
-			continue
-		}
-		add("pii.ssn-contextual", "pii", "Contextual US Social Security Number", ActionBlock, m[0], text[m[0]:m[1]])
 	}
 
 	// 5. Validated IBAN (all profiles -> block).

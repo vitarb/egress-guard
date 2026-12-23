@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Portable Linux system tray applet for egress-guard.
 
-Displays a lightweight 3-state shield icon in the desktop system tray:
+Displays a lightweight 4-state shield icon in the desktop system tray:
   - Armed (slate/teal): active with 0 locked sessions and no recent blocks
+  - Paused (muted/amber): agent hooks temporarily paused/disabled by operator (Git hooks stay active)
   - Locked (amber):     1+ session is egress-grounded or quarantined
   - Alert (red):        block or retry-loop escalation within the last 5 minutes
 
@@ -11,15 +12,16 @@ Supports both Linux tray protocols automatically:
   - X11 window managers (i3bar, XFCE, Polybar, awesome, bspwm): Gtk.StatusIcon (XEmbed)
 
 Security & UX guarantees:
-  - Layered strictly on `egress-guard unlock --json` and `events --json`; never reads
-    `pii-private.toml`, transcripts, window titles, or raw secrets.
+  - Layered strictly on `egress-guard unlock --json`, `events --json`, and `pause`/`resume`;
+    never reads `pii-private.toml`, transcripts, window titles, or raw secrets.
   - Strict top-level height caps (max 5 locked sessions + overflow submenu; max 4
     coalesced recent block rows) so menus stay compact and never overflow the screen.
-  - Per-session scoped unlock (`--harness` + `--mode`) directly in each session submenu;
-    no nested confirmation menus, no global disable toggle, and no bulk unlock-all in tray.
+  - Operator pause/disable submenu (`15m`, `1h`, or until re-enabled) with one-click
+    top-level `Resume Protection` when paused; Git hooks always remain active.
+  - Per-session scoped unlock (`--harness` + `--mode`) directly in each session submenu.
   - Jump-to-window when live (`i3`/`sway`/`wmctrl`), falling back to opening the session
     in a local terminal (`$TERMINAL` / standard Linux terminals) when the window is closed.
-  - Event-driven via Gio inotify monitors + single one-shot alert-expiry timer (no 30s poll).
+  - Event-driven via Gio inotify monitors + single one-shot expiry timer (no 30s poll).
 """
 
 from __future__ import annotations
@@ -66,6 +68,14 @@ ICON_SVGS: dict[str, bytes] = {
         b'fill="#1e293b" stroke="#94a3b8" stroke-width="1.8" stroke-linejoin="round"/>'
         b'<path d="M8.6 12.1l2.3 2.3 4.7-4.8" fill="none" stroke="#34d399" '
         b'stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>'
+        b"</svg>"
+    ),
+    "paused": (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">'
+        b'<path d="M12 2.2L4.2 5.4v5.7c0 5.1 3.3 9.7 7.8 10.9 4.5-1.2 7.8-5.8 7.8-10.9V5.4L12 2.2z" '
+        b'fill="#27272a" stroke="#a1a1aa" stroke-width="1.8" stroke-dasharray="2.4 1.6" stroke-linejoin="round"/>'
+        b'<rect x="9.1" y="8.4" width="2.1" height="7.2" rx="0.8" fill="#fbbf24"/>'
+        b'<rect x="12.8" y="8.4" width="2.1" height="7.2" rx="0.8" fill="#fbbf24"/>'
         b"</svg>"
     ),
     "locked": (
@@ -134,6 +144,28 @@ def run_cli_json(eg_bin: str, args: list[str]) -> tuple[bool, list[dict[str, Any
         return False, []
     except Exception:
         return False, []
+
+
+def run_cli_json_obj(eg_bin: str, args: list[str]) -> tuple[bool, dict[str, Any]]:
+    try:
+        res = subprocess.run(
+            [eg_bin, *args],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False, {}
+        raw = res.stdout.strip()
+        if not raw:
+            return True, {}
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return True, parsed
+        return False, {}
+    except Exception:
+        return False, {}
 
 
 def run_cli_action(eg_bin: str, args: list[str]) -> bool:
@@ -578,13 +610,39 @@ def open_session_in_terminal(harness: str, session_id: str, cwd: str = "") -> bo
         return False
 
 
+def compact_remaining(ts: str, now: dt.datetime) -> str:
+    parsed = parse_rfc3339(ts)
+    if parsed is None:
+        return ""
+    secs = max(0, int((parsed - now).total_seconds()))
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{(secs + 59) // 60}m"
+    return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
+
+
 def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_windows: bool = True) -> dict[str, Any]:
     now = now or dt.datetime.now(dt.timezone.utc)
     ok_lock, locked = run_cli_json(eg_bin, ["unlock", "--json"])
     ok_ev, raw_events = run_cli_json(eg_bin, ["events", "--json", "-n", str(EVENTS_TAIL_LIMIT)])
+    ok_pause, pause_obj = run_cli_json_obj(eg_bin, ["pause", "--status", "--json"])
 
-    cli_ok = ok_lock and ok_ev
+    cli_ok = ok_lock and ok_ev and ok_pause
     wm_kind, live_windows = query_live_windows() if resolve_windows else ("none", {})
+
+    paused = bool(pause_obj.get("paused")) if ok_pause else False
+    pause_expires_at = str(pause_obj.get("expires_at") or "").strip() if paused else ""
+    pause_expires_in: int | None = None
+    if paused and pause_expires_at:
+        exp_dt = parse_rfc3339(pause_expires_at)
+        if exp_dt is not None:
+            rem = int((exp_dt - now).total_seconds())
+            if rem <= 0:
+                paused = False
+                pause_expires_at = ""
+            else:
+                pause_expires_in = max(2, rem + 2)
 
     # Determine newest alert timestamp and next one-shot expiry time (seconds).
     recent_alert = False
@@ -609,6 +667,10 @@ def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_win
     if not cli_ok:
         state = "alert"
         summary = "Status unavailable"
+    elif paused:
+        state = "paused"
+        rem_lbl = compact_remaining(pause_expires_at, now) if pause_expires_at else ""
+        summary = f"Paused ({rem_lbl} left)" if rem_lbl else "Disabled (agent hooks)"
     elif recent_alert:
         state = "alert"
         summary = f"{len(ordered_locked)} locked · recent block" if ordered_locked else "Recent block"
@@ -619,14 +681,22 @@ def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_win
         state = "ok"
         summary = "Armed"
 
+    next_expiry: int | None = None
+    for candidate in (alert_expires_in, pause_expires_in):
+        if isinstance(candidate, int) and candidate > 0:
+            if next_expiry is None or candidate < next_expiry:
+                next_expiry = candidate
+
     return {
         "ok": cli_ok,
         "state": state,
         "summary": summary,
+        "paused": paused,
+        "pause_expires_at": pause_expires_at,
         "locked_count": len(ordered_locked),
         "grounded_count": len(grounded),
         "quarantined_count": len(quarantined),
-        "alert_expires_in": alert_expires_in,
+        "alert_expires_in": next_expiry,
         "wm_kind": wm_kind,
         "live_windows": live_windows,
         "quarantined": quarantined,
@@ -698,7 +768,7 @@ def run_self_test(eg_bin: str) -> int:
             return 1
 
     snap = compute_snapshot(eg_bin, resolve_windows=False)
-    if not snap["ok"] or snap["state"] not in ("ok", "locked", "alert"):
+    if not snap["ok"] or snap["state"] not in ("ok", "paused", "locked", "alert"):
         print(f"FAIL: unexpected state {snap}", file=sys.stderr)
         return 1
     # Verify unsafe session IDs are always rejected by terminal launcher builder.
@@ -861,6 +931,27 @@ class EgressTrayApp:
         term_bin = resolve_terminal()
 
         self._add_insensitive(menu, f"Egress Guard · {snap['summary']}")
+        if snap["ok"]:
+            if snap["paused"]:
+                resume_item = Gtk.MenuItem(label="Resume Protection")
+                resume_item.connect("activate", lambda _w: self._do_resume())
+                menu.append(resume_item)
+                self._add_insensitive(menu, "  Git hooks remain active")
+            else:
+                pause_parent = Gtk.MenuItem(label="Pause / Disable Guard")
+                pause_sub = Gtk.Menu()
+                p15 = Gtk.MenuItem(label="Pause for 15 minutes")
+                p15.connect("activate", lambda _w: self._do_pause("15m"))
+                pause_sub.append(p15)
+                p60 = Gtk.MenuItem(label="Pause for 1 hour")
+                p60.connect("activate", lambda _w: self._do_pause("1h"))
+                pause_sub.append(p60)
+                pause_sub.append(Gtk.SeparatorMenuItem())
+                p_inf = Gtk.MenuItem(label="Disable until re-enabled")
+                p_inf.connect("activate", lambda _w: self._do_pause(""))
+                pause_sub.append(p_inf)
+                pause_parent.set_submenu(pause_sub)
+                menu.append(pause_parent)
         menu.append(Gtk.SeparatorMenuItem())
 
         if not snap["ok"]:
@@ -990,6 +1081,17 @@ class EgressTrayApp:
             args += ["--mode", mode]
         args.append(sid)
         run_cli_action(self.eg_bin, args)
+        self.refresh_now()
+
+    def _do_pause(self, duration: str) -> None:
+        args = ["pause"]
+        if duration:
+            args += ["--for", duration]
+        run_cli_action(self.eg_bin, args)
+        self.refresh_now()
+
+    def _do_resume(self) -> None:
+        run_cli_action(self.eg_bin, ["resume"])
         self.refresh_now()
 
     def _do_clear_events(self) -> None:
