@@ -15,6 +15,8 @@ import (
 
 func testConfig(t *testing.T) *Config {
 	t.Helper()
+	t.Setenv("EGRESS_GUARD_DISABLED", "")
+	t.Setenv("EGRESS_GUARD_NO_PRIVATE", "")
 	dir := t.TempDir()
 	includeHost := false
 	cfg := &Config{

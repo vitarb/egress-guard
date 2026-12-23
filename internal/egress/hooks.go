@@ -271,7 +271,7 @@ func (e *Engine) inspectUnsentClaudeTranscript(transcriptPath, cwd string) (bool
 			}
 		}
 		if len(blocked) > 0 {
-			return true, summarizeFindings(blocked)
+			return true, summarizeRuleList(blocked)
 		}
 	}
 	return false, ""
@@ -353,7 +353,7 @@ func (e *Engine) inspectUnsentAgyTranscript(transcriptPath, cwd string) (bool, s
 				}
 			}
 			if len(blocked) > 0 {
-				return true, summarizeFindings(blocked)
+				return true, summarizeRuleList(blocked)
 			}
 		}
 	}
@@ -515,7 +515,7 @@ func resolveHookPath(cwd, raw string) string {
 	return filepath.Clean(p)
 }
 
-func summarizeFindings(findings []Finding) string {
+func summarizeRuleList(findings []Finding) string {
 	var rules []string
 	seen := map[string]bool{}
 	for _, f := range findings {
@@ -532,9 +532,26 @@ func summarizeFindings(findings []Finding) string {
 		return "egress policy block"
 	}
 	if len(rules) > 4 {
-		return fmt.Sprintf("Blocked by egress-guard: %s (+%d more)", strings.Join(rules[:4], ", "), len(rules)-4)
+		return fmt.Sprintf("%s (+%d more)", strings.Join(rules[:4], ", "), len(rules)-4)
 	}
-	return "Blocked by egress-guard: " + strings.Join(rules, ", ")
+	return strings.Join(rules, ", ")
+}
+
+func cleanQuarantineRules(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.TrimPrefix(s, "Blocked by egress-guard: ")
+	if s == "" {
+		return "earlier blocked content"
+	}
+	return s
+}
+
+func summarizeFindings(findings []Finding) string {
+	list := summarizeRuleList(findings)
+	if list == "egress policy block" {
+		return list
+	}
+	return "Blocked by egress-guard: " + list
 }
 
 // expandSimpleBraces expands bounded bash brace expressions like `.e{n,}v` -> [".env", ".ev"]
@@ -1248,45 +1265,48 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		// clean message in the same conversation would otherwise flush earlier blocked prompts to the cloud.
 		if rec, ok := e.isSessionQuarantined("agy", payload.ConversationID); ok {
 			return terminateAgy(fmt.Sprintf(
-				"Blocked by egress-guard: this conversation is quarantined (%s) because Antigravity retains earlier blocked prompts in history and would flush them to the cloud model. Start a new session (/new) to continue safely, or use local zero-egress `pi-safe` for sensitive material.",
-				rec.Rules,
+				"Blocked by egress-guard: this conversation is quarantined (%s) because Antigravity retains earlier blocked prompts in history and would flush them to the cloud model. Start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
+				cleanQuarantineRules(rec.Rules),
 			))
+		}
+
+		// Inspect the current prompt first on invocationNum == 0 so a first-turn block reports the
+		// current prompt directly instead of blaming "unsent conversation history" (Antigravity writes
+		// the current USER_INPUT step to transcript.jsonl before firing PreInvocation).
+		if payload.InvocationNum == 0 && strings.TrimSpace(payload.LastUserInput) != "" {
+			if findings, err := e.ScanBytes([]byte(payload.LastUserInput), payload.CWD, "user-prompt", "", ScanOptions{
+				Profile:     ProfileCloudSession,
+				RepoRoot:    payload.CWD,
+				TreatAsText: true,
+			}); err == nil {
+				var blocked []Finding
+				for _, f := range findings {
+					if f.Action == ActionBlock {
+						blocked = append(blocked, f)
+					}
+				}
+				if len(blocked) > 0 {
+					ruleList := summarizeRuleList(blocked)
+					e.quarantineSession("agy", payload.ConversationID, ruleList)
+					return terminateAgy(fmt.Sprintf(
+						"Blocked by egress-guard: %s — conversation quarantined so this blocked prompt cannot flush to the cloud on a later message. Start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
+						ruleList,
+					))
+				}
+			}
 		}
 
 		// Layer 2: Defense-in-depth inspection of unsent steps in transcriptPath (after last PLANNER_RESPONSE).
 		if tainted, reason := e.inspectUnsentAgyTranscript(payload.TranscriptPath, payload.CWD); tainted {
-			e.quarantineSession("agy", payload.ConversationID, reason)
+			cleanReason := cleanQuarantineRules(reason)
+			e.quarantineSession("agy", payload.ConversationID, cleanReason)
 			return terminateAgy(fmt.Sprintf(
-				"Blocked by egress-guard: unsent conversation history contains blocked material (%s) that would flush to the cloud model. Conversation is now quarantined — start a new session (/new) to continue safely, or use local zero-egress `pi-safe` for sensitive material.",
-				reason,
+				"Blocked by egress-guard: unsent conversation history contains blocked material (%s) that would flush to the cloud model. Conversation is now quarantined — start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
+				cleanReason,
 			))
 		}
 
-		if payload.InvocationNum != 0 || strings.TrimSpace(payload.LastUserInput) == "" {
-			return json.Marshal(map[string]any{})
-		}
-		findings, err := e.ScanBytes([]byte(payload.LastUserInput), payload.CWD, "user-prompt", "", ScanOptions{
-			Profile:     ProfileCloudSession,
-			RepoRoot:    payload.CWD,
-			TreatAsText: true,
-		})
-		if err != nil {
-			return json.Marshal(map[string]any{})
-		}
-		var blocked []Finding
-		for _, f := range findings {
-			if f.Action == ActionBlock {
-				blocked = append(blocked, f)
-			}
-		}
-		if len(blocked) == 0 {
-			return json.Marshal(map[string]any{})
-		}
-		summary := summarizeFindings(blocked)
-		e.quarantineSession("agy", payload.ConversationID, summary)
-		return terminateAgy(
-			summary + " — conversation quarantined so this blocked prompt cannot flush to the cloud on a later message. Start a new session (/new) to continue safely, or use local zero-egress `pi-safe` for sensitive material.",
-		)
+		return json.Marshal(map[string]any{})
 
 	default:
 		return []byte("{}"), nil
@@ -1322,18 +1342,19 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 				"decision": "block",
 				"reason": fmt.Sprintf(
 					"Blocked by egress-guard: this Claude session is quarantined (%s) because an earlier sensitive tool output remains in the session transcript and would flush to the cloud on your next message. Start a fresh session (/clear or new claude session) to continue safely.",
-					rec.Rules,
+					cleanQuarantineRules(rec.Rules),
 				),
 			})
 		}
 		// Layer 2: Defense-in-depth inspection of unsent tool_result blocks in transcript_path.
 		if tainted, reason := e.inspectUnsentClaudeTranscript(payload.TranscriptPath, payload.CWD); tainted {
-			e.quarantineSession("claude", payload.SessionID, reason)
+			cleanReason := cleanQuarantineRules(reason)
+			e.quarantineSession("claude", payload.SessionID, cleanReason)
 			return json.Marshal(map[string]any{
 				"decision": "block",
 				"reason": fmt.Sprintf(
 					"Blocked by egress-guard: unsent session transcript contains blocked tool output (%s) that would flush to the cloud model. Session is now quarantined — start a fresh session (/clear or new claude session) to continue safely.",
-					reason,
+					cleanReason,
 				),
 			})
 		}
@@ -1360,7 +1381,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		}
 		return json.Marshal(map[string]any{
 			"decision": "block",
-			"reason":   summarizeFindings(blocked) + " (use local zero-egress `pi-safe` for sensitive data).",
+			"reason":   summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data).",
 		})
 
 	case "PreToolUse":
@@ -1369,7 +1390,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 				"hookSpecificOutput": map[string]any{
 					"hookEventName":            "PreToolUse",
 					"permissionDecision":       "deny",
-					"permissionDecisionReason": fmt.Sprintf("Blocked by egress-guard: session is quarantined (%s). Start a fresh session to continue safely.", rec.Rules),
+					"permissionDecisionReason": fmt.Sprintf("Blocked by egress-guard: session is quarantined (%s). Start a fresh session to continue safely.", cleanQuarantineRules(rec.Rules)),
 				},
 			})
 		}
@@ -1415,8 +1436,9 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		if len(blocked) == 0 {
 			return []byte("{}"), nil
 		}
+		ruleList := summarizeRuleList(blocked)
 		summary := summarizeFindings(blocked)
-		e.quarantineSession("claude", payload.SessionID, summary)
+		e.quarantineSession("claude", payload.SessionID, ruleList)
 		return json.Marshal(map[string]any{
 			"continue":   false,
 			"stopReason": summary + " — turn halted and session quarantined so sensitive tool output cannot flush on a later message. Start a fresh session (/clear or new claude session) to continue safely.",
@@ -1470,7 +1492,7 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 		}
 		return json.Marshal(map[string]any{
 			"decision": "block",
-			"reason":   summarizeFindings(blocked) + " (use local zero-egress `pi-safe` for sensitive data).",
+			"reason":   summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data).",
 		})
 
 	case "PreToolUse":

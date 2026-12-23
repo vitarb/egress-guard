@@ -267,16 +267,26 @@ func TestAgyPreInvocationQuarantinePreventsHistoryFlush(t *testing.T) {
 		return resp
 	}
 
-	// Turn 1: Prompt with SSN -> must terminate AND quarantine conversation.
-	r1 := callPreInv(cid, "", 0, "check SSN "+ssn)
+	// Turn 1: Prompt with SSN (even when transcript already recorded current USER_INPUT) ->
+	// must terminate directly for current prompt (not "unsent conversation history") with no duplicate prefix.
+	t1Dir := t.TempDir()
+	t1Path := filepath.Join(t1Dir, "transcript.jsonl")
+	_ = os.WriteFile(t1Path, []byte(`{"step_index":0,"type":"USER_INPUT","content":"check SSN `+ssn+`"}`+"\n"), 0o600)
+	r1 := callPreInv(cid, t1Path, 0, "check SSN "+ssn)
 	if r1["terminationBehavior"] != "terminate" {
 		t.Fatalf("Turn 1 expected terminate, got %+v", r1)
 	}
+	if b, _ := json.Marshal(r1); strings.Contains(string(b), "unsent conversation history") || strings.Count(string(b), "Blocked by egress-guard:") != 1 || strings.Contains(string(b), "pi-safe") {
+		t.Fatalf("Turn 1 message should directly cite current prompt with single prefix and generic wording, got %s", string(b))
+	}
 
-	// Turn 2: Prompt with DB URI -> must stay terminated.
-	r2 := callPreInv(cid, "", 0, "debug "+dbURI)
+	// Turn 2: Follow-up prompt in SAME quarantined conversation -> single prefix, cites quarantine.
+	r2 := callPreInv(cid, t1Path, 0, "debug "+dbURI)
 	if r2["terminationBehavior"] != "terminate" {
 		t.Fatalf("Turn 2 expected terminate, got %+v", r2)
+	}
+	if b, _ := json.Marshal(r2); strings.Count(string(b), "Blocked by egress-guard:") != 1 {
+		t.Fatalf("Turn 2 quarantined message must not duplicate prefix, got %s", string(b))
 	}
 
 	// Turn 3 (THE EXACT BUG REPRO): Clean prompt in SAME conversation -> MUST STILL TERMINATE
