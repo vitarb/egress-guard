@@ -50,5 +50,14 @@ private_visibility_ttl_seconds = 900
 # notify = "auto"
 # notify_cooldown_seconds = 30
 # notify_escalate_threshold = 3
+# Session egress circuit-breaker (both enabled by default):
+# - taint_on_ingest: passively grounds external-egress tools (websearch, webfetch, cloud subagents,
+#   remote MCPs, outbound curl/scp/gh) for a local-model session once it reads sensitive secrets/PII.
+#   Local tools stay 100% usable; stops even first-try obfuscated (base64/reversed/dashless) exfiltration.
+# - ground_on_tripwire: grounds all subsequent outbound egress tools for a session once any outbound
+#   tool call trips a blocking rule until you start a new session or run `egress-guard unground`.
+# taint_on_ingest = true
+# ground_on_tripwire = true
+
 # Optional custom notifier argv receiving strictly sanitized JSON on stdin (e.g., i3 window-focus bridge):
 # notify_command = ["/path/to/custom-notify-bridge"]

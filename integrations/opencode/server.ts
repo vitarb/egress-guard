@@ -31,6 +31,7 @@ import { Plugin } from "@opencode/plugin";
 
 interface GuardReq {
   harness: "opencode";
+  session_id?: string;
   kind:
     | "prompt"
     | "tool_before"
@@ -38,7 +39,8 @@ interface GuardReq {
     | "shell_before"
     | "http_request"
     | "tool_egress"
-    | "shell_egress";
+    | "shell_egress"
+    | "taint_check";
   cwd?: string;
   tool_name?: string;
   args?: Record<string, unknown>;
@@ -49,6 +51,7 @@ interface GuardResp {
   decision: "allow" | "block" | "sanitize" | "warn";
   reason?: string;
   sanitized_text?: string;
+  grounded?: boolean;
 }
 
 interface OpenCodeLocalConfig {
@@ -83,6 +86,9 @@ function isFailOpen(): boolean {
 }
 
 function transportFailureResp(kind: GuardReq["kind"], detail: string): GuardResp {
+  if (kind === "taint_check") {
+    return { decision: "allow" };
+  }
   if (isFailOpen()) {
     return { decision: "warn", reason: `${detail} (allowed via EGRESS_GUARD_FAIL_OPEN=1)` };
   }
@@ -355,6 +361,7 @@ export default Plugin.define({
 
     const sessionIsLocal = new Map<string, boolean>();
     const activeCloudSessions = new Set<string>();
+    const groundedSessions = new Set<string>();
     const activeAbort = new AbortController();
 
     const recordSessionLocality = (sessionID: string | undefined, local: boolean) => {
@@ -413,6 +420,7 @@ export default Plugin.define({
         } else if (ev.type === "session.deleted") {
           sessionIsLocal.delete(sid);
           activeCloudSessions.delete(sid);
+          groundedSessions.delete(sid);
         } else {
           activeCloudSessions.delete(sid);
         }
@@ -429,16 +437,33 @@ export default Plugin.define({
       recordSessionLocality(event?.sessionID, local);
     });
 
-    // 2. Inspect user prompts and attached files before staging (cloud sessions only).
+    // 2. Inspect user prompts and attached files: block on cloud sessions; passively
+    //    taint-check on local sessions so pasted secrets/PII ground outbound egress tools.
     const regPrompt = await ctx.session.hook("prompt", async (event: any) => {
       if (isDisabled()) return;
-      if (await resolveSessionIsLocal(event?.sessionID)) return;
+      const sid = typeof event?.sessionID === "string" ? event.sessionID : "";
       const text = typeof event?.prompt?.text === "string" ? event.prompt.text : "";
       const files = extractPromptFiles(event?.prompt?.files);
       if (!text.trim() && files.length === 0) return;
 
+      if (await resolveSessionIsLocal(sid)) {
+        if (sid && !groundedSessions.has(sid)) {
+          const resp = await queryGuard({
+            harness: "opencode",
+            session_id: sid,
+            kind: "taint_check",
+            cwd: workdir,
+            text,
+            args: files.length > 0 ? { files } : undefined,
+          });
+          if (resp.grounded) groundedSessions.add(sid);
+        }
+        return;
+      }
+
       const resp = await queryGuard({
         harness: "opencode",
+        session_id: sid || undefined,
         kind: "prompt",
         cwd: workdir,
         text,
@@ -450,18 +475,20 @@ export default Plugin.define({
     });
 
     // 3. Inspect tool calls: full checks on cloud sessions; always-on network/cloud-egress
-    //    checks (websearch, webfetch, cloud subagents, remote MCP, outbound network shell) on local sessions.
+    //    checks + session egress circuit-breaker on local sessions.
     const regToolBefore = await ctx.tool.hook("execute.before", async (event: any) => {
       if (isDisabled()) return;
+      const sid = typeof event?.sessionID === "string" ? event.sessionID : "";
       const toolName = String(event?.tool || "");
       const input = (event?.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
-      const local = await resolveSessionIsLocal(event?.sessionID);
+      const local = await resolveSessionIsLocal(sid);
 
       if (local) {
         const egressKind = classifyLocalToolEgress(toolName, input, cfg, sessionIsLocal);
         if (egressKind === "none") return;
         const resp = await queryGuard({
           harness: "opencode",
+          session_id: sid || undefined,
           kind: egressKind,
           cwd: workdir,
           tool_name: toolName,
@@ -471,6 +498,12 @@ export default Plugin.define({
               ? String(input.command ?? input.cmd ?? input.command_line ?? "")
               : undefined,
         });
+        if (resp.grounded && sid) {
+          groundedSessions.add(sid);
+        } else if (resp.decision === "allow" && sid) {
+          // Operator may have run `egress-guard unground`; stay synchronized with Go disk state.
+          groundedSessions.delete(sid);
+        }
         if (resp.decision === "block" || resp.decision === "sanitize") {
           throw new Error(resp.reason || "Blocked by egress-guard");
         }
@@ -479,20 +512,51 @@ export default Plugin.define({
 
       const resp = await queryGuard({
         harness: "opencode",
+        session_id: sid || undefined,
         kind: "tool_before",
         cwd: workdir,
         tool_name: toolName,
         args: input,
       });
+      if (resp.grounded && sid) groundedSessions.add(sid);
       if (resp.decision === "block" || resp.decision === "sanitize") {
         throw new Error(resp.reason || "Blocked by egress-guard");
       }
     });
 
-    // 4. Redact secrets/PII in tool outputs and tool errors before cloud model context sees them.
+    // 4. Cloud sessions: redact secrets/PII in tool outputs & errors before cloud context sees them.
+    //    Local sessions: passively taint-check read/shell outputs so ingesting secrets grounds outbound tools.
     const regToolAfter = await ctx.tool.hook("execute.after", async (event: any) => {
       if (isDisabled()) return;
-      if (await resolveSessionIsLocal(event?.sessionID)) return;
+      const sid = typeof event?.sessionID === "string" ? event.sessionID : "";
+      const local = await resolveSessionIsLocal(sid);
+
+      if (local) {
+        if (!sid || groundedSessions.has(sid)) return;
+        const input = (event?.input && typeof event.input === "object" ? event.input : undefined) as
+          | Record<string, unknown>
+          | undefined;
+        let combined = "";
+        if (event?.status === "completed" && event?.result) {
+          combined = [extractText(event.result.output), extractText(event.result.content)]
+            .filter(Boolean)
+            .join("\n");
+        } else if (event?.status === "error" && event?.error) {
+          combined = extractText(event.error);
+        }
+        if (!combined.trim() && !input) return;
+        const resp = await queryGuard({
+          harness: "opencode",
+          session_id: sid,
+          kind: "taint_check",
+          cwd: workdir,
+          tool_name: String(event?.tool || ""),
+          args: input,
+          text: combined,
+        });
+        if (resp.grounded) groundedSessions.add(sid);
+        return;
+      }
 
       if (event?.status === "completed" && event?.result) {
         const combined = [extractText(event.result.output), extractText(event.result.content)]
@@ -501,6 +565,7 @@ export default Plugin.define({
         if (!combined.trim()) return;
         const resp = await queryGuard({
           harness: "opencode",
+          session_id: sid || undefined,
           kind: "tool_after",
           cwd: workdir,
           tool_name: String(event?.tool || ""),

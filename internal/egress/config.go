@@ -57,6 +57,14 @@ type PolicyConfig struct {
 	NotifyCooldownSeconds   int      `toml:"notify_cooldown_seconds"`   // Per-(agent,workspace,rule) cooldown (default 30)
 	NotifyEscalateThreshold int      `toml:"notify_escalate_threshold"` // Blocks in 5m to escalate to critical (default 3)
 
+	// Session egress circuit-breaker controls (both enabled by default).
+	// TaintOnIngest passively grounds external egress tools for a local-model session after it
+	// reads sensitive secrets/PII (local tools keep working; prevents first-try obfuscated exfil).
+	TaintOnIngest *bool `toml:"taint_on_ingest"`
+	// GroundOnTripwire grounds all subsequent outbound egress tools for a session once any
+	// outbound tool call trips a blocking secret/PII rule until the user clears it or starts a new session.
+	GroundOnTripwire *bool `toml:"ground_on_tripwire"`
+
 	// Optional path to Pi models.json or managed local endpoints file for Pi local-model verification.
 	LocalModelsFile string `toml:"local_models_file"`
 }
@@ -169,6 +177,22 @@ func (c *Config) BlockExifGPSEnabled() bool {
 		return true
 	}
 	return *c.Policy.BlockExifGPS
+}
+
+// TaintOnIngestEnabled returns true unless explicitly disabled in policy.toml.
+func (c *Config) TaintOnIngestEnabled() bool {
+	if c == nil || c.Policy.TaintOnIngest == nil {
+		return true
+	}
+	return *c.Policy.TaintOnIngest
+}
+
+// GroundOnTripwireEnabled returns true unless explicitly disabled in policy.toml.
+func (c *Config) GroundOnTripwireEnabled() bool {
+	if c == nil || c.Policy.GroundOnTripwire == nil {
+		return true
+	}
+	return *c.Policy.GroundOnTripwire
 }
 
 // ResolvedSensitiveMediaDirs returns configured sensitive media directories, defaulting to

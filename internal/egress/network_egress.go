@@ -26,14 +26,19 @@ func isLoopbackURLString(s string) bool {
 // scanStringWithURLDecode scans raw text (and, when percent-encoding is present, its
 // URL-query-decoded form) so secrets/PII exfiltrated in query strings cannot bypass via %2D/%3A.
 func (e *Engine) scanStringWithURLDecode(cwd, location, raw string, blocked *[]Finding) {
+	e.scanStringWithURLDecodeOpts(cwd, location, raw, false, blocked)
+}
+
+func (e *Engine) scanStringWithURLDecodeOpts(cwd, location, raw string, strictPAN bool, blocked *[]Finding) {
 	if strings.TrimSpace(raw) == "" {
 		return
 	}
 	scanOne := func(s string) {
 		f, err := e.ScanBytes([]byte(s), cwd, location, "", ScanOptions{
-			Profile:     ProfileCloudSession,
-			RepoRoot:    cwd,
-			TreatAsText: true,
+			Profile:            ProfileCloudSession,
+			RepoRoot:           cwd,
+			TreatAsText:        true,
+			StrictUngroupedPAN: strictPAN,
 		})
 		if err != nil {
 			return
@@ -405,10 +410,88 @@ func nodeHasNonLoopbackNetworkCall(node syntax.Node) bool {
 	return found
 }
 
-// inspectShellNetworkEgress inspects a shell command for outbound network exfiltration ONLY.
-// Used for local-model sessions so pure local commands (cat, grep, pytest, local curl to
-// 127.0.0.1) run with zero friction, while outbound network commands (curl/wget/scp/rsync/gh/nc,
-// piped file reads into curl, and inline python/node HTTP exfiltration) are strictly gated.
+// shellCommandHasOutboundNetwork reports whether cmdLine invokes any non-loopback network
+// client (curl/wget/scp/rsync/gh/nc/ssh or inline python/node HTTP client).
+func shellCommandHasOutboundNetwork(cmdLine string) bool {
+	return shellCommandHasOutboundNetworkDepth(cmdLine, 0)
+}
+
+func shellCommandHasOutboundNetworkDepth(cmdLine string, depth int) bool {
+	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
+		return false
+	}
+	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
+	prog, err := parser.Parse(strings.NewReader(cmdLine), "cmd")
+	if err != nil {
+		low := strings.ToLower(cmdLine)
+		for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
+			if strings.Contains(low, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	if nodeHasNonLoopbackNetworkCall(prog) {
+		return true
+	}
+	found := false
+	syntax.Walk(prog, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		ce, ok := n.(*syntax.CallExpr)
+		if !ok || len(ce.Args) == 0 {
+			return true
+		}
+		cmdBase, args := unwrapShellCommandWords(ce.Args)
+		if cmdBase == "eval" && len(args) > 0 {
+			if shellCommandHasOutboundNetworkDepth(strings.Join(args, " "), depth+1) {
+				found = true
+				return false
+			}
+		}
+		if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
+			for i := 0; i < len(args); i++ {
+				if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
+					if shellCommandHasOutboundNetworkDepth(args[i+1], depth+1) {
+						found = true
+						return false
+					}
+				}
+			}
+		}
+		if cmdBase == "python" || cmdBase == "python3" || cmdBase == "node" || cmdBase == "ruby" || cmdBase == "perl" || cmdBase == "php" {
+			for i := 0; i < len(args); i++ {
+				if (args[i] == "-c" || args[i] == "-e" || args[i] == "-r") && i+1 < len(args) {
+					code := args[i+1]
+					if !reInlineNetworkAPI.MatchString(code) {
+						continue
+					}
+					urls := reInlineAnyHTTP.FindAllString(code, -1)
+					if len(urls) > 0 {
+						allLoop := true
+						for _, u := range urls {
+							if !reInlineLoopback.MatchString(u) {
+								allLoop = false
+								break
+							}
+						}
+						if allLoop {
+							continue
+						}
+					}
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// inspectShellNetworkEgress inspects a shell command for outbound network exfiltration
+// and egress-guard anti-tampering ONLY. Pure local commands run with zero friction.
 func (e *Engine) inspectShellNetworkEgress(cwd, cmdLine string) (string, string, []Finding) {
 	ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
 	defer cancel()
@@ -429,14 +512,31 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
 		return
 	}
+	addTamperBlock := func(desc, raw string) {
+		*blocked = append(*blocked, Finding{
+			RuleID:      "shell.guard-tamper",
+			Category:    "secret",
+			Description: desc,
+			Action:      ActionBlock,
+			Profile:     ProfileCloudSession,
+			Location:    "shell-egress",
+			Fingerprint: FingerprintValue("shell.guard-tamper", raw),
+			Redacted:    "<REDACTED:CMD>",
+			Source:      "hook",
+		})
+	}
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	prog, err := parser.Parse(strings.NewReader(cmdLine), "cmd")
 	if err != nil {
-		// Unparseable shell command: only inspect if it mentions an obvious network client.
+		// Unparseable shell command: still guard tamper & obvious network clients.
 		low := strings.ToLower(cmdLine)
+		if strings.Contains(low, "egress-grounded") || strings.Contains(low, "egress-guard unground") {
+			addTamperBlock("Agent shell command may not tamper with egress-guard grounded state", "egress-grounded")
+			return
+		}
 		for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
 			if strings.Contains(low, tok) {
-				e.scanStringWithURLDecode(cwd, "shell-egress", cmdLine, blocked)
+				e.scanStringWithURLDecodeOpts(cwd, "shell-egress", cmdLine, true, blocked)
 				break
 			}
 		}
@@ -447,7 +547,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 		// Scan literal command text in upstream pipe stage and inspect any local files it reads.
 		var sb strings.Builder
 		_ = syntax.NewPrinter().Print(&sb, src)
-		e.scanStringWithURLDecode(cwd, "shell-egress-pipe", sb.String(), blocked)
+		e.scanStringWithURLDecodeOpts(cwd, "shell-egress-pipe", sb.String(), true, blocked)
 		syntax.Walk(src, func(sub syntax.Node) bool {
 			switch sn := sub.(type) {
 			case *syntax.Redirect:
@@ -498,6 +598,20 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			if cmdBase == "" {
 				return true
 			}
+			// Anti-tamper: local models may not clear egress-guard grounding/quarantine/allowlist state.
+			if cmdBase == "egress-guard" && len(args) > 0 &&
+				(args[0] == "unground" || args[0] == "unquarantine" || args[0] == "allow") {
+				addTamperBlock("Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
+				return true
+			}
+			for _, a := range args {
+				lowArg := strings.ToLower(filepath.ToSlash(a))
+				if strings.Contains(lowArg, "/egress-grounded") || strings.HasSuffix(lowArg, "egress-grounded") ||
+					strings.Contains(lowArg, "/agy-tainted") || strings.Contains(lowArg, "/claude-tainted") {
+					addTamperBlock("Agent shell command may not access egress-guard state directory", a)
+					return true
+				}
+			}
 			// Recurse into nested `sh -c` / `bash -c` / `eval`.
 			if cmdBase == "eval" && len(args) > 0 {
 				e.inspectShellNetworkEgressDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason)
@@ -517,6 +631,10 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				for i := 0; i < len(args); i++ {
 					if (args[i] == "-c" || args[i] == "-e" || args[i] == "-r") && i+1 < len(args) {
 						code := args[i+1]
+						if strings.Contains(strings.ToLower(code), "egress-grounded") {
+							addTamperBlock("Inline script may not access egress-guard grounded state", cmdBase+":tamper")
+							continue
+						}
 						if !reInlineNetworkAPI.MatchString(code) {
 							continue
 						}
@@ -534,7 +652,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 								continue
 							}
 						}
-						e.scanStringWithURLDecode(cwd, "shell-egress:"+cmdBase, code, blocked)
+						e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, code, true, blocked)
 						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
 							if len(m) >= 2 {
 								e.inspectUploadFile(ctx, cwd, m[1], dedup, blocked, incomplete, incompleteReason)
@@ -549,7 +667,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				if isStrictlyLoopbackHTTPCommand(args) {
 					return true
 				}
-				e.scanStringWithURLDecode(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), blocked)
+				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
 				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
 					e.inspectUploadFile(ctx, cwd, p, dedup, blocked, incomplete, incompleteReason)
 				}
@@ -560,7 +678,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				if isStrictlyLoopbackRemoteTransfer(args) {
 					return true
 				}
-				e.scanStringWithURLDecode(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), blocked)
+				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
 				for _, src := range extractTransferSourcePaths(args) {
 					e.inspectUploadFile(ctx, cwd, src, dedup, blocked, incomplete, incompleteReason)
 				}
@@ -568,7 +686,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			}
 
 			if isAlwaysNetworkEgressCmd(cmdBase, args) {
-				e.scanStringWithURLDecode(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), blocked)
+				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
 				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
 					e.inspectUploadFile(ctx, cwd, p, dedup, blocked, incomplete, incompleteReason)
 				}

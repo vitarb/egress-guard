@@ -38,9 +38,9 @@ var (
 	reIDCardHeader = regexp.MustCompile(`(?i)\b(?:driver(?:'s)?\s+licen[cs]e|identification\s+card|state\s+id\s+card)\b`)
 	reIDCardCorrob = regexp.MustCompile(`(?i)\b(?:dmv|restrictions|endorsements|organ\s+donor|class\s+[a-z0-9]|dln|dob|issued)\b`)
 
-	// Candidate payment card sequences (13-19 digits with optional spaces or dashes).
-	reCardCandidate = regexp.MustCompile(`(?:\b|[^\dA-Fa-f])((?:\d[ -]?){13,19})(?:\b|[^\dA-Fa-f])`)
-	reCardGrouped   = regexp.MustCompile(`^(?:\d{4}(?:-\d{4}){3}|\d{4}(?: \d{4}){3}|\d{4}-\d{6}-\d{5}|\d{4} \d{6} \d{5})$`)
+	// Candidate payment card sequences (13-19 digits with optional spaces, dashes, or dots).
+	reCardCandidate = regexp.MustCompile(`(?:\b|[^\dA-Fa-f])((?:\d[ -.]?){13,19})(?:\b|[^\dA-Fa-f])`)
+	reCardGrouped   = regexp.MustCompile(`^(?:\d{4}(?:[- .]\d{4}){3}|\d{4}[- .]\d{6}[- .]\d{5})$`)
 	reCardContext   = regexp.MustCompile(`(?i)\b(?:card|credit|debit|visa|mastercard|amex|discover|pan|cvv|cvc|expir|billing|payment)\b`)
 
 	// Contextual US SSN (valid area/group/serial bounds; requires nearby context).
@@ -788,7 +788,15 @@ func findWordMatch(haystackLower, needleLower string) int {
 }
 
 // scanHardRules runs all deterministic rules independent of Betterleaks.
+func isHexAlphaByte(b byte) bool {
+	return (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
 func scanHardRules(cfg *Config, text, location, commit string, profile Profile, strictPaths bool) []Finding {
+	return scanHardRulesOpts(cfg, text, location, commit, profile, strictPaths, false)
+}
+
+func scanHardRulesOpts(cfg *Config, text, location, commit string, profile Profile, strictPaths bool, strictUngroupedPAN bool) []Finding {
 	var out []Finding
 	addAtLine := func(ruleID, category, desc string, action Action, line int, raw string) {
 		out = append(out, Finding{
@@ -912,16 +920,28 @@ func scanHardRules(cfg *Config, text, location, commit string, profile Profile, 
 
 	// 3. Luhn-validated payment cards (all profiles -> block).
 	for _, m := range reCardCandidate.FindAllStringSubmatchIndex(text, -1) {
+		// Reject decimal fractions (0.4532...) and hex runs (a4532...).
+		if m[2] > 0 && (text[m[2]-1] == '.' || isHexAlphaByte(text[m[2]-1])) {
+			continue
+		}
+		if m[3] < len(text) && (text[m[3]] == '.' || isHexAlphaByte(text[m[3]])) {
+			continue
+		}
 		raw := strings.TrimSpace(text[m[2]:m[3]])
 		digits := digitsOnly(raw)
 		if !plausibleIssuer(digits) || !luhnValid(digits) {
 			continue
 		}
-		// Context-free matching only for standard 4-4-4-4 / Amex 4-6-5 grouping so SVG paths & numeric tables never FP.
+		// Standard 4-4-4-4 / Amex 4-6-5 grouping always matches context-free.
+		// Bare ungrouped 15/16-digit PANs match context-free on outbound network queries/URLs
+		// (strictUngroupedPAN), while source-file/Git scans require card context to avoid numeric-table FPs.
 		if !reCardGrouped.MatchString(raw) {
-			win := contextWindow(text, m[2], m[3], 120)
-			if !reCardContext.MatchString(win) {
-				continue
+			allowBare := strictUngroupedPAN && (len(digits) == 15 || len(digits) == 16)
+			if !allowBare {
+				win := contextWindow(text, m[2], m[3], 120)
+				if !reCardContext.MatchString(win) {
+					continue
+				}
 			}
 		}
 		add("pii.payment-card", "pii", "Luhn-validated payment card number", ActionBlock, m[2], digits)
