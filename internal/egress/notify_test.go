@@ -1,0 +1,201 @@
+package egress
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func waitForLineCount(t *testing.T, path string, want int, timeout time.Duration) []string {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(path); err == nil {
+			var lines []string
+			for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+				if strings.TrimSpace(ln) != "" {
+					lines = append(lines, ln)
+				}
+			}
+			if len(lines) >= want {
+				return lines
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	b, _ := os.ReadFile(path)
+	var lines []string
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if strings.TrimSpace(ln) != "" {
+			lines = append(lines, ln)
+		}
+	}
+	return lines
+}
+
+func TestNotificationsZeroPIICooldownAndCriticalEscalation(t *testing.T) {
+	cfg := testConfig(t)
+	// Re-enable notifications explicitly for this test with a local capture script.
+	t.Setenv("EGRESS_GUARD_NO_NOTIFY", "")
+	t.Setenv("WINDOWID", "83886091")
+
+	td := t.TempDir()
+	captureFile := filepath.Join(td, "notified.jsonl")
+	script := filepath.Join(td, "mock-notify.sh")
+	scriptBody := "#!/bin/sh\ncat >> " + captureFile + "\n"
+	if err := os.WriteFile(script, []byte(scriptBody), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg.Policy.Notify = "on"
+	cfg.Policy.NotifyCommand = []string{script}
+	cfg.Policy.NotifyCooldownSeconds = 30
+	cfg.Policy.NotifyEscalateThreshold = 3
+	eng := NewEngine(cfg)
+
+	fakePat := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+	fakeSSN := "123" + "-" + "45" + "-" + "6789"
+	secretCWD := "/home/" + "secretuser/private-taxes/my-repo"
+
+	callAgyPreTool := func(cmd string) {
+		raw, _ := json.Marshal(map[string]any{
+			"hookEventName":  "PreToolUse",
+			"conversationId": "conv-notify-1",
+			"cwd":            secretCWD,
+			"toolCall": map[string]any{
+				"name": "run_command",
+				"args": map[string]any{"CommandLine": cmd},
+			},
+		})
+		out, err := eng.HandleAgyHook(raw)
+		if err != nil {
+			t.Fatalf("HandleAgyHook error: %v", err)
+		}
+		var resp map[string]any
+		_ = json.Unmarshal(out, &resp)
+		if resp["decision"] != "deny" {
+			t.Fatalf("expected deny, got %+v", resp)
+		}
+	}
+
+	// Block 1: fires initial normal notification with exact agent identity & window_id.
+	callAgyPreTool("echo " + fakePat + " && cat /home/" + "secretuser/.env")
+	lines1 := waitForLineCount(t, captureFile, 1, 2*time.Second)
+	if len(lines1) != 1 {
+		t.Fatalf("expected 1 notification after first block, got %d", len(lines1))
+	}
+
+	var ev1 NotifyEvent
+	if err := json.Unmarshal([]byte(lines1[0]), &ev1); err != nil {
+		t.Fatalf("unmarshal event 1: %v", err)
+	}
+	if ev1.Harness != "Antigravity" || ev1.Event != "PreToolUse" || ev1.Tool != "run_command" {
+		t.Fatalf("unexpected agent/tool identity: %+v", ev1)
+	}
+	if ev1.Workspace != "my-repo" {
+		t.Fatalf("workspace must be basename only, got %q", ev1.Workspace)
+	}
+	if ev1.WindowID != "83886091" {
+		t.Fatalf("expected numeric WINDOWID 83886091, got %q", ev1.WindowID)
+	}
+	if ev1.Urgency != "normal" || ev1.RepeatCount != 1 {
+		t.Fatalf("expected normal urgency repeat=1, got %+v", ev1)
+	}
+
+	// Strict zero-PII / zero-secret assertion across BOTH notification payload and events.jsonl!
+	eventsRaw, err := os.ReadFile(eng.eventsLogPath())
+	if err != nil {
+		t.Fatalf("read events.jsonl: %v", err)
+	}
+	for label, blob := range map[string]string{
+		"notification": lines1[0],
+		"events.jsonl": string(eventsRaw),
+	} {
+		for _, forbidden := range []string{fakePat, fakeSSN, "secretuser", "private-taxes", "/.env", "cat "} {
+			if strings.Contains(blob, forbidden) {
+				t.Fatalf("%s leaked forbidden substring %q: %s", label, forbidden, blob)
+			}
+		}
+	}
+
+	// Block 2 (same rule within 30s cooldown): MUST be suppressed (anti-spam), still logged in events.jsonl.
+	callAgyPreTool("echo " + fakePat)
+	time.Sleep(120 * time.Millisecond)
+	lines2 := waitForLineCount(t, captureFile, 2, 150*time.Millisecond)
+	if len(lines2) != 1 {
+		t.Fatalf("expected cooldown to suppress duplicate notification (want 1, got %d)", len(lines2))
+	}
+
+	// Block 3 (hits threshold=3 within 5m): MUST immediately escalate to critical urgency!
+	callAgyPreTool("echo " + fakePat + " " + fakeSSN)
+	lines3 := waitForLineCount(t, captureFile, 2, 2*time.Second)
+	if len(lines3) != 2 {
+		t.Fatalf("expected critical escalation toast on 3rd block (want 2 total, got %d)", len(lines3))
+	}
+	var evCrit NotifyEvent
+	if err := json.Unmarshal([]byte(lines3[1]), &evCrit); err != nil {
+		t.Fatalf("unmarshal critical event: %v", err)
+	}
+	if evCrit.Urgency != "critical" || evCrit.RepeatCount != 3 || !strings.Contains(evCrit.Title, "REPEATED BLOCKS") {
+		t.Fatalf("expected critical repeat=3 title, got %+v", evCrit)
+	}
+
+	// Blocks 4 and 5 (sustained retry loop within 60s critical cooldown): MUST NOT spam extra toasts!
+	callAgyPreTool("echo " + fakePat)
+	callAgyPreTool("echo " + fakePat)
+	time.Sleep(150 * time.Millisecond)
+	lines5 := waitForLineCount(t, captureFile, 3, 150*time.Millisecond)
+	if len(lines5) != 2 {
+		t.Fatalf("expected sustained retry loop to remain rate-limited at 2 toasts, got %d", len(lines5))
+	}
+
+	// Audit log MUST have all 5 events recorded accurately.
+	recorded, err := eng.ReadRecentEvents(20)
+	if err != nil || len(recorded) != 5 {
+		t.Fatalf("expected 5 audit events in events.jsonl, got %d err=%v", len(recorded), err)
+	}
+
+	// Direct user prompt block (PreInvocation) MUST NOT spam desktop notifications.
+	rawPreInv, _ := json.Marshal(map[string]any{
+		"hookEventName":  "PreInvocation",
+		"conversationId": "conv-direct-prompt",
+		"cwd":            secretCWD,
+		"invocationNum":  0,
+		"lastUserInput":  "check SSN " + fakeSSN,
+	})
+	_, _ = eng.HandleAgyHook(rawPreInv)
+	time.Sleep(120 * time.Millisecond)
+	linesAfterPrompt := waitForLineCount(t, captureFile, 3, 100*time.Millisecond)
+	if len(linesAfterPrompt) != 2 {
+		t.Fatalf("direct PreInvocation prompt block must NOT emit desktop toast, got %d", len(linesAfterPrompt))
+	}
+
+	// Non-numeric / injected WINDOWID must be stripped cleanly.
+	t.Setenv("WINDOWID", "123;rm -rf /")
+	if got := sanitizeWindowID(os.Getenv("WINDOWID")); got != "" {
+		t.Fatalf("expected injected WINDOWID to sanitize to empty, got %q", got)
+	}
+
+	// Different harness (Codex PreToolUse) identifies Codex distinctly in its own scope.
+	codexRaw, _ := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse",
+		"cwd":             secretCWD,
+		"tool_name":       "Bash",
+		"tool_input":      map[string]any{"command": "cat .env"},
+	})
+	_, _ = eng.HandleCodexHook(codexRaw)
+	linesCodex := waitForLineCount(t, captureFile, 3, 2*time.Second)
+	if len(linesCodex) != 3 {
+		t.Fatalf("expected Codex PreToolUse notification (want 3 total, got %d)", len(linesCodex))
+	}
+	var evCodex NotifyEvent
+	if err := json.Unmarshal([]byte(linesCodex[2]), &evCodex); err != nil {
+		t.Fatalf("unmarshal codex event: %v", err)
+	}
+	if evCodex.Harness != "Codex" || evCodex.Tool != "Bash" || evCodex.WindowID != "" {
+		t.Fatalf("unexpected Codex event: %+v", evCodex)
+	}
+}

@@ -43,3 +43,12 @@ private_visibility_ttl_seconds = 900
 # Opt-in media OCR during Git hooks (disabled by default to keep commits/pushes fast on asset repos).
 # scan_media_in_pre_commit = false
 # scan_media_in_git_history = false
+
+# Desktop notifications for autonomous agent tool blocks & Git hook blocks ("auto" | "on" | "off").
+# "auto" notifies only when a desktop session (DISPLAY/WAYLAND_DISPLAY or macOS) is present,
+# never echoes raw secrets/commands/full paths, deduplicates bursts, and escalates repeated blocks.
+# notify = "auto"
+# notify_cooldown_seconds = 30
+# notify_escalate_threshold = 3
+# Optional custom notifier argv receiving strictly sanitized JSON on stdin (e.g., i3 window-focus bridge):
+# notify_command = ["/path/to/custom-notify-bridge"]

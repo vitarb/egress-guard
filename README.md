@@ -187,6 +187,8 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 - Launch any harness without egress hooks for one session: `EGRESS_GUARD_DISABLED=1 agy` (also works for `claude`, `codex`, `pi`; intentionally ignored by Git hooks — use `--no-verify` for manual Git overrides).
 - Narrow overrides: `EGRESS_GUARD_NO_PRIVATE=1` skips `pii-private.toml` only.
 - Inspect or clear quarantined sessions: `egress-guard unquarantine [--list | --all | <session-id>]`.
+- Inspect recent blocked events: `egress-guard events [-n 20] [--json] [--clear]`.
+- **Desktop notifications & retry-loop alerts:** Autonomous tool denials (`PreToolUse`/`PostToolUse`/Pi) and Git hook blocks fire non-blocking, strictly sanitized desktop alerts (`notify-send` on Linux, `osascript` on macOS, or custom `notify_command` receiving sanitized JSON with `window_id` for click-to-focus WM bridges). Never leaks raw secrets/commands/full paths, suppresses duplicates with a 30s cooldown, escalates to **`critical`** urgency on 3+ blocks in the same workspace within 5 minutes, and stays silent in SSH/CI (`notify = "off"` or `EGRESS_GUARD_NO_NOTIFY=1` disables).
 
 ---
 

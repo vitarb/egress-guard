@@ -29,6 +29,7 @@ Usage:
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
   egress-guard unquarantine [--list | --all | <conversation-id>]
+  egress-guard events [-n N] [--json] [--clear]
   egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
   egress-guard version
@@ -171,6 +172,10 @@ func cmdGitHook(args []string) int {
 	switch args[0] {
 	case "pre-commit":
 		res, _ := eng.RunGitPreCommit(ctx)
+		if res != nil && res.Blocked {
+			cwd, _ := os.Getwd()
+			eng.RecordAndNotify("Git", "pre-commit", "block", cwd, "", res.Findings, "git.block")
+		}
 		return emitResult(res, "text")
 	case "commit-msg":
 		if len(args) < 2 {
@@ -194,6 +199,10 @@ func cmdGitHook(args []string) int {
 			remoteURL = rem[1]
 		}
 		res, _ := eng.RunGitPrePush(ctx, remoteName, remoteURL, os.Stdin, egress.Profile(*prof))
+		if res != nil && res.Blocked {
+			cwd, _ := os.Getwd()
+			eng.RecordAndNotify("Git", "pre-push", "block", cwd, "", res.Findings, "git.block")
+		}
 		return emitResult(res, "text")
 	default:
 		fmt.Fprintf(os.Stderr, "unknown git-hook: %s\n", args[0])
@@ -490,8 +499,61 @@ func cmdDoctorCheck() int {
 	if recs, err := eng.ListQuarantinedSessions(); err == nil && len(recs) > 0 {
 		fmt.Printf("  quarantined:   %d session(s) (run `egress-guard unquarantine --list`)\n", len(recs))
 	}
+	fmt.Printf("  notifications: %s\n", eng.CheckNotifyStatus())
 	if mediaFailed {
 		return egress.ExitIncomplete
+	}
+	return 0
+}
+
+func cmdEvents(args []string) int {
+	fs := flag.NewFlagSet("events", flag.ContinueOnError)
+	limit := fs.Int("n", 20, "Maximum number of recent block events to show")
+	asJSON := fs.Bool("json", false, "Emit JSON array")
+	clearAll := fs.Bool("clear", false, "Clear local sanitized events log and cooldown state")
+	if err := fs.Parse(args); err != nil {
+		return egress.ExitIncomplete
+	}
+	cfg, err := egress.LoadConfig()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	eng := egress.NewEngine(cfg)
+	if *clearAll {
+		if err := eng.ClearRecentEvents(); err != nil {
+			fmt.Fprintf(os.Stderr, "[egress-guard] clear events: %v\n", err)
+			return egress.ExitIncomplete
+		}
+		fmt.Println("Cleared egress-guard events log and notification state.")
+		return 0
+	}
+	events, err := eng.ReadRecentEvents(*limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] read events: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(events)
+		return 0
+	}
+	if len(events) == 0 {
+		fmt.Println("No recent egress-guard block events recorded.")
+		return 0
+	}
+	for _, ev := range events {
+		urg := ""
+		if ev.Urgency == "critical" {
+			urg = fmt.Sprintf(" [CRITICAL %dx/5m]", ev.RepeatCount)
+		}
+		tool := ""
+		if ev.Tool != "" {
+			tool = "/" + ev.Tool
+		}
+		fmt.Printf("%s  %-11s  %-18s  %-18s  %s%s\n",
+			ev.Timestamp, ev.Harness, ev.Event+tool, ev.Workspace, strings.Join(ev.Rules, ","), urg)
 	}
 	return 0
 }
@@ -698,6 +760,8 @@ func main() {
 		code = cmdAllow(os.Args[2:])
 	case "unquarantine":
 		code = cmdUnquarantine(os.Args[2:])
+	case "events":
+		code = cmdEvents(os.Args[2:])
 	case "setup-media":
 		code = cmdSetupMedia(os.Args[2:])
 	case "doctor-check":

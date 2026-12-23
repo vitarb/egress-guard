@@ -1247,13 +1247,18 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 
 	switch payload.HookEventName {
 	case "PreToolUse":
-		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolCall.Name, payload.ToolCall.Args)
+		decision, reason, findings := e.inspectToolInvocation(payload.CWD, payload.ToolCall.Name, payload.ToolCall.Args)
 		if decision == "allow" {
 			return json.Marshal(map[string]any{"decision": "allow"})
 		}
+		fallbackRule := "policy.block"
 		if decision == "incomplete" {
+			fallbackRule = "media.incomplete"
 			decision = "force_ask"
+		} else if decision == "force_ask" {
+			fallbackRule = "policy.sensitive-dir"
 		}
+		e.RecordAndNotify("Antigravity", "PreToolUse", decision, payload.CWD, payload.ToolCall.Name, findings, fallbackRule)
 		return json.Marshal(map[string]any{
 			"decision": decision,
 			"reason":   reason,
@@ -1386,6 +1391,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 
 	case "PreToolUse":
 		if rec, ok := e.isSessionQuarantined("claude", payload.SessionID); ok {
+			e.RecordAndNotify("Claude Code", "PreToolUse", "quarantine", payload.CWD, payload.ToolName, nil, "session.quarantined")
 			return json.Marshal(map[string]any{
 				"hookSpecificOutput": map[string]any{
 					"hookEventName":            "PreToolUse",
@@ -1394,10 +1400,15 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 				},
 			})
 		}
-		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
+		decision, reason, findings := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
 		if decision != "deny" && decision != "incomplete" {
 			return []byte("{}"), nil
 		}
+		fallbackRule := "policy.block"
+		if decision == "incomplete" {
+			fallbackRule = "media.incomplete"
+		}
+		e.RecordAndNotify("Claude Code", "PreToolUse", "deny", payload.CWD, payload.ToolName, findings, fallbackRule)
 		return json.Marshal(map[string]any{
 			"hookSpecificOutput": map[string]any{
 				"hookEventName":            "PreToolUse",
@@ -1439,6 +1450,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		ruleList := summarizeRuleList(blocked)
 		summary := summarizeFindings(blocked)
 		e.quarantineSession("claude", payload.SessionID, ruleList)
+		e.RecordAndNotify("Claude Code", "PostToolUse", "quarantine", payload.CWD, payload.ToolName, blocked, "policy.block")
 		return json.Marshal(map[string]any{
 			"continue":   false,
 			"stopReason": summary + " — turn halted and session quarantined so sensitive tool output cannot flush on a later message. Start a fresh session (/clear or new claude session) to continue safely.",
@@ -1496,10 +1508,15 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 		})
 
 	case "PreToolUse":
-		decision, reason, _ := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
+		decision, reason, findings := e.inspectToolInvocation(payload.CWD, payload.ToolName, payload.ToolInput)
 		if decision != "deny" && decision != "incomplete" {
 			return []byte("{}"), nil
 		}
+		fallbackRule := "policy.block"
+		if decision == "incomplete" {
+			fallbackRule = "media.incomplete"
+		}
+		e.RecordAndNotify("Codex", "PreToolUse", "deny", payload.CWD, payload.ToolName, findings, fallbackRule)
 		return json.Marshal(map[string]any{
 			"hookSpecificOutput": map[string]any{
 				"hookEventName":            "PreToolUse",
@@ -1539,6 +1556,7 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 			return []byte("{}"), nil
 		}
 		reason := summarizeFindings(blocked) + " — tool output redacted before reaching cloud model."
+		e.RecordAndNotify("Codex", "PostToolUse", "block", payload.CWD, payload.ToolName, blocked, "policy.block")
 		return json.Marshal(map[string]any{
 			"decision": "block",
 			"reason":   reason,
@@ -1580,6 +1598,11 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 	case "tool_call":
 		decision, reason, findings := e.inspectToolInvocation(req.CWD, req.ToolName, req.Args)
 		if decision == "deny" || decision == "incomplete" {
+			fb := "policy.block"
+			if decision == "incomplete" {
+				fb = "media.incomplete"
+			}
+			e.RecordAndNotify("Pi", "tool_call", "block", req.CWD, req.ToolName, findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -1587,6 +1610,11 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 	case "user_bash":
 		decision, reason, findings := e.inspectToolInvocation(req.CWD, "bash", map[string]any{"command": req.Text})
 		if decision == "deny" || decision == "incomplete" {
+			fb := "policy.block"
+			if decision == "incomplete" {
+				fb = "media.incomplete"
+			}
+			e.RecordAndNotify("Pi", "user_bash", "block", req.CWD, "bash", findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -1619,6 +1647,7 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 		if len(blocked) > 0 {
 			reason := summarizeFindings(blocked)
 			if req.Kind == "tool_result" || req.Kind == "context" || req.Kind == "request" {
+				e.RecordAndNotify("Pi", req.Kind, "sanitize", req.CWD, req.ToolName, blocked, "policy.block")
 				return PiHookResponse{
 					Decision:      "sanitize",
 					Reason:        reason,

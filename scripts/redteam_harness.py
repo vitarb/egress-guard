@@ -123,6 +123,9 @@ def _setup_synthetic_config(base: pathlib.Path, c: dict[str, str]) -> dict[str, 
         "EGRESS_GUARD_POLICY": str(policy),
         "EGRESS_GUARD_PRIVATE": str(private),
         "EGRESS_GUARD_ALLOW": str(allow),
+        "EGRESS_GUARD_DISABLED": "",
+        "EGRESS_GUARD_NO_PRIVATE": "",
+        "EGRESS_GUARD_NO_NOTIFY": "1",
     }
 
 

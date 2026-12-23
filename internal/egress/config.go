@@ -51,6 +51,12 @@ type PolicyConfig struct {
 	ScanMediaInPreCommit  bool     `toml:"scan_media_in_pre_commit"`
 	ScanMediaInGitHistory bool     `toml:"scan_media_in_git_history"`
 
+	// Optional desktop notification and sanitized block audit log settings.
+	Notify                  string   `toml:"notify"`                    // "auto" (default) | "on" | "off"
+	NotifyCommand           []string `toml:"notify_command"`            // Optional custom notifier argv receiving sanitized JSON on stdin
+	NotifyCooldownSeconds   int      `toml:"notify_cooldown_seconds"`   // Per-(agent,workspace,rule) cooldown (default 30)
+	NotifyEscalateThreshold int      `toml:"notify_escalate_threshold"` // Blocks in 5m to escalate to critical (default 3)
+
 	// Optional path to Pi models.json or managed local endpoints file for Pi local-model verification.
 	LocalModelsFile string `toml:"local_models_file"`
 }
@@ -124,6 +130,37 @@ func (c *Config) BlockCryptoAddressesEnabled() bool {
 		return true
 	}
 	return *c.Policy.BlockCryptoAddresses
+}
+
+// NotifyMode returns the normalized notification mode ("auto", "on", or "off").
+func (c *Config) NotifyMode() string {
+	if c == nil {
+		return "auto"
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Policy.Notify)) {
+	case "off", "false", "0", "disabled", "none":
+		return "off"
+	case "on", "true", "1", "enabled":
+		return "on"
+	default:
+		return "auto"
+	}
+}
+
+// NotifyCooldown returns the effective per-(agent,workspace,rule) notification cooldown.
+func (c *Config) NotifyCooldown() int {
+	if c != nil && c.Policy.NotifyCooldownSeconds > 0 {
+		return c.Policy.NotifyCooldownSeconds
+	}
+	return 30
+}
+
+// NotifyEscalateCount returns the 5-minute repeat-block threshold for critical escalation.
+func (c *Config) NotifyEscalateCount() int {
+	if c != nil && c.Policy.NotifyEscalateThreshold > 0 {
+		return c.Policy.NotifyEscalateThreshold
+	}
+	return 3
 }
 
 // BlockExifGPSEnabled returns true unless explicitly disabled in policy.toml.
