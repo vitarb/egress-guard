@@ -15,8 +15,10 @@ Security & UX guarantees:
     `pii-private.toml`, transcripts, window titles, or raw secrets.
   - Strict top-level height caps (max 5 locked sessions + overflow submenu; max 4
     coalesced recent block rows) so menus stay compact and never overflow the screen.
-  - Per-session scoped unlock (`--harness` + `--mode`) with deliberate confirmation for
-    quarantined sessions; no global disable toggle or bulk unlock-all in the tray.
+  - Per-session scoped unlock (`--harness` + `--mode`) directly in each session submenu;
+    no nested confirmation menus, no global disable toggle, and no bulk unlock-all in tray.
+  - Jump-to-window when live (`i3`/`sway`/`wmctrl`), falling back to opening the session
+    in a local terminal (`$TERMINAL` / standard Linux terminals) when the window is closed.
   - Event-driven via Gio inotify monitors + single one-shot alert-expiry timer (no 30s poll).
 """
 
@@ -27,6 +29,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -42,6 +45,19 @@ ALERT_WINDOW_SECONDS = 300
 MAX_TOP_LOCKED = 5
 MAX_RECENT_GROUPS = 4
 EVENTS_TAIL_LIMIT = 30
+RE_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+TERMINAL_FALLBACKS = (
+    "x-terminal-emulator",
+    "ghostty",
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "foot",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+)
 
 ICON_SVGS: dict[str, bytes] = {
     "ok": (
@@ -391,6 +407,177 @@ def focus_resolved_window(wm_kind: str, window_id: str, meta: dict[str, Any] | N
     return False
 
 
+def extra_user_bin_dirs() -> list[str]:
+    home = pathlib.Path.home()
+    candidates = [
+        home / ".local/bin",
+        home / ".npm-global/bin",
+        home / ".cargo/bin",
+        home / "go/bin",
+        home / ".bun/bin",
+        home / ".gemini/antigravity-cli/bin",
+    ]
+    return [str(p) for p in candidates if p.is_dir()]
+
+
+def augmented_path() -> str:
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    seen = set(parts)
+    for d in extra_user_bin_dirs():
+        if d not in seen:
+            parts.append(d)
+            seen.add(d)
+    return os.pathsep.join(parts)
+
+
+def find_user_binary(name: str) -> str | None:
+    cand = name.strip()
+    if not cand or any(ch in cand for ch in ("\x00", "\n", "\r")):
+        return None
+    if os.sep in cand:
+        p = pathlib.Path(cand)
+        return str(p) if (p.is_file() and os.access(p, os.X_OK)) else None
+    return shutil.which(cand, path=augmented_path())
+
+
+def resolve_terminal() -> str | None:
+    env_term = os.environ.get("TERMINAL", "").strip()
+    if env_term and " " not in env_term:
+        found = find_user_binary(env_term)
+        if found:
+            return found
+    for name in TERMINAL_FALLBACKS:
+        found = find_user_binary(name)
+        if found:
+            return found
+    return None
+
+
+def safe_existing_cwd(cwd: str) -> str | None:
+    s = cwd.strip()
+    if not s or len(s) > 1024 or any(ch in s for ch in ("\x00", "\n", "\r")):
+        return None
+    p = pathlib.Path(s)
+    if p.is_absolute() and p.is_dir():
+        return str(p)
+    return None
+
+
+def build_session_resume_argv(harness: str, session_id: str, cwd: str = "") -> list[str] | None:
+    """Build a direct, shell-free argv to inspect a session in its native CLI harness.
+
+    Never unlocks the session and never passes an auto-prompt. Rejects any session ID
+    that does not match a strict alphanumeric-leading allowlist so flags cannot be injected.
+    """
+    sid = session_id.strip()
+    if not RE_SAFE_SESSION_ID.match(sid):
+        return None
+
+    h = harness.strip().lower()
+    work_dir = safe_existing_cwd(cwd)
+
+    if h == "opencode":
+        bin_path = find_user_binary("opencode")
+        if not bin_path:
+            return None
+        argv = [bin_path, "--session", sid]
+        if work_dir:
+            argv.append(work_dir)
+        return argv
+    if h in ("agy", "antigravity"):
+        bin_path = find_user_binary("agy")
+        return [bin_path, "--conversation", sid] if bin_path else None
+    if h == "pi":
+        bin_path = find_user_binary("pi")
+        return [bin_path, "--session", sid] if bin_path else None
+    if h == "codex":
+        bin_path = find_user_binary("codex")
+        if not bin_path:
+            return None
+        argv = [bin_path, "resume"]
+        if work_dir:
+            argv += ["-C", work_dir]
+        argv.append(sid)
+        return argv
+    if h in ("claude", "claude code"):
+        bin_path = find_user_binary("claude")
+        return [bin_path, "--resume", sid] if bin_path else None
+    if h in ("gemini", "gemini cli"):
+        bin_path = find_user_binary("gemini")
+        return [bin_path, "--resume", sid] if bin_path else None
+    return None
+
+
+def build_terminal_argv(term_bin: str, cmd_argv: list[str], cwd: str = "") -> list[str]:
+    base = pathlib.Path(term_bin).name.lower()
+    work_dir = safe_existing_cwd(cwd)
+    if base == "ghostty":
+        args = [term_bin]
+        if work_dir:
+            args.append(f"--working-directory={work_dir}")
+        return [*args, "-e", *cmd_argv]
+    if base == "alacritty":
+        args = [term_bin]
+        if work_dir:
+            args += ["--working-directory", work_dir]
+        return [*args, "-e", *cmd_argv]
+    if base == "kitty":
+        args = [term_bin]
+        if work_dir:
+            args += ["--directory", work_dir]
+        return [*args, "--", *cmd_argv]
+    if base == "wezterm":
+        args = [term_bin, "start"]
+        if work_dir:
+            args += ["--cwd", work_dir]
+        return [*args, "--", *cmd_argv]
+    if base == "foot":
+        args = [term_bin]
+        if work_dir:
+            args += ["-D", work_dir]
+        return [*args, *cmd_argv]
+    if base == "gnome-terminal":
+        args = [term_bin]
+        if work_dir:
+            args.append(f"--working-directory={work_dir}")
+        return [*args, "--", *cmd_argv]
+    if base == "konsole":
+        args = [term_bin]
+        if work_dir:
+            args += ["--workdir", work_dir]
+        return [*args, "-e", *cmd_argv]
+    if base == "xfce4-terminal":
+        args = [term_bin]
+        if work_dir:
+            args.append(f"--working-directory={work_dir}")
+        return [*args, "-x", *cmd_argv]
+    return [term_bin, "-e", *cmd_argv]
+
+
+def open_session_in_terminal(harness: str, session_id: str, cwd: str = "") -> bool:
+    cmd_argv = build_session_resume_argv(harness, session_id, cwd)
+    term_bin = resolve_terminal()
+    if not cmd_argv or not term_bin:
+        return False
+    work_dir = safe_existing_cwd(cwd) or str(pathlib.Path.home())
+    full_argv = build_terminal_argv(term_bin, cmd_argv, work_dir)
+    env = os.environ.copy()
+    env["PATH"] = augmented_path()
+    try:
+        subprocess.Popen(
+            full_argv,
+            cwd=work_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
 def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_windows: bool = True) -> dict[str, Any]:
     now = now or dt.datetime.now(dt.timezone.utc)
     ok_lock, locked = run_cli_json(eg_bin, ["unlock", "--json"])
@@ -514,6 +701,14 @@ def run_self_test(eg_bin: str) -> int:
     if not snap["ok"] or snap["state"] not in ("ok", "locked", "alert"):
         print(f"FAIL: unexpected state {snap}", file=sys.stderr)
         return 1
+    # Verify unsafe session IDs are always rejected by terminal launcher builder.
+    for bad_sid in ("", "--dangerously-skip-permissions", "-e", "ses;id", "../etc/passwd"):
+        if build_session_resume_argv("opencode", bad_sid) is not None:
+            print(f"FAIL: unsafe session_id accepted: {bad_sid!r}", file=sys.stderr)
+            return 1
+    if build_session_resume_argv("cursor", "valid-123") is not None:
+        print("FAIL: IDE-only harness unexpectedly built CLI argv", file=sys.stderr)
+        return 1
     icon_dir = materialize_svg_icons()
     for state_name in ICON_SVGS:
         if not (icon_dir / f"egress-guard-{state_name}.svg").is_file():
@@ -593,11 +788,12 @@ class EgressTrayApp:
             parts.append(age)
         return " · ".join(parts)
 
-    def _build_session_item(self, rec: dict[str, Any], label: str) -> Any:
+    def _build_session_item(self, rec: dict[str, Any], label: str, term_bin: str | None) -> Any:
         Gtk = self.Gtk
         mode = str(rec.get("mode") or "grounded")
         harness_key = str(rec.get("harness") or "")
         sid = str(rec.get("session_id") or "")
+        cwd = str(rec.get("cwd") or "")
         wid = str(rec.get("window_id") or "").strip()
         rule_ids = [str(r) for r in (rec.get("rule_ids") or []) if r]
         live_windows = self.snapshot["live_windows"]
@@ -607,37 +803,35 @@ class EgressTrayApp:
         row = Gtk.MenuItem(label=label)
         sub = Gtk.Menu()
 
-        # 1. Primary action: Jump to Window (validated against live WM tree; never displays window titles)
+        # 1. Primary navigation: focus live window, or open session in a terminal if closed.
         if win_meta is not None:
             ws_lbl = str(win_meta.get("workspace_label") or "Window")
             jump_item = Gtk.MenuItem(label=f"Jump to Window · {ws_lbl}")
             jump_item.connect("activate", lambda _w, w=wid, m=win_meta, k=wm_kind: focus_resolved_window(k, w, m))
             sub.append(jump_item)
+        elif term_bin and build_session_resume_argv(harness_key, sid, cwd):
+            open_label = "Open Session in Terminal" if mode == "grounded" else "Inspect in Terminal (Quarantined)"
+            open_item = Gtk.MenuItem(label=open_label)
+            open_item.connect("activate", lambda _w, h=harness_key, s=sid, d=cwd: open_session_in_terminal(h, s, d))
+            sub.append(open_item)
         else:
             self._add_insensitive(sub, "Window unavailable")
 
         sub.append(Gtk.SeparatorMenuItem())
 
-        # 2. Scoped Unlock action (strictly scoped by --harness and --mode)
+        # 2. Direct one-click scoped unlock (already 1 level deep inside session submenu).
         if mode == "grounded":
             unlock_item = Gtk.MenuItem(label="Unlock Egress")
             unlock_item.connect("activate", lambda _w, s=sid, h=harness_key: self._do_unlock_scoped(s, h, "grounded"))
             sub.append(unlock_item)
         else:
-            self._add_insensitive(sub, "Start a fresh session (/new) recommended")
-            clear_parent = Gtk.MenuItem(label="Clear Quarantine")
-            confirm_menu = Gtk.Menu()
-            confirm_item = Gtk.MenuItem(label="Confirm Clear Quarantine")
-            confirm_item.connect(
-                "activate", lambda _w, s=sid, h=harness_key: self._do_unlock_scoped(s, h, "quarantined")
-            )
-            confirm_menu.append(confirm_item)
-            clear_parent.set_submenu(confirm_menu)
-            sub.append(clear_parent)
+            clear_item = Gtk.MenuItem(label="Clear Quarantine")
+            clear_item.connect("activate", lambda _w, s=sid, h=harness_key: self._do_unlock_scoped(s, h, "quarantined"))
+            sub.append(clear_item)
 
         sub.append(Gtk.SeparatorMenuItem())
 
-        # 3. Compact sanitized details footer
+        # 3. Compact sanitized details footer (never displays raw cwd or secrets).
         self._add_insensitive(sub, f"Session   {short_session_tag(sid)}")
         if rule_ids:
             self._add_insensitive(sub, f"Rule      {', '.join(rule_ids[:2])}")
@@ -645,7 +839,7 @@ class EgressTrayApp:
         row.set_submenu(sub)
         return row
 
-    def _render_session_rows(self, records: list[dict[str, Any]], now: dt.datetime) -> list[Any]:
+    def _render_session_rows(self, records: list[dict[str, Any]], now: dt.datetime, term_bin: str | None) -> list[Any]:
         # Disambiguate identical row labels with a short session tag only when needed.
         base_labels = [self._session_base_label(r, now) for r in records]
         counts: dict[str, int] = {}
@@ -656,7 +850,7 @@ class EgressTrayApp:
         for rec, lbl in zip(records, base_labels):
             if counts[lbl] > 1:
                 lbl = f"{lbl} · #{short_session_tag(str(rec.get('session_id') or ''))}"
-            items.append(self._build_session_item(rec, f"  {lbl}"))
+            items.append(self._build_session_item(rec, f"  {lbl}", term_bin))
         return items
 
     def _build_menu(self) -> Any:
@@ -664,6 +858,7 @@ class EgressTrayApp:
         menu = Gtk.Menu()
         snap = self.snapshot
         now = dt.datetime.now(dt.timezone.utc)
+        term_bin = resolve_terminal()
 
         self._add_insensitive(menu, f"Egress Guard · {snap['summary']}")
         menu.append(Gtk.SeparatorMenuItem())
@@ -683,18 +878,18 @@ class EgressTrayApp:
 
             if top_q:
                 self._add_insensitive(menu, f"QUARANTINED · {len(quarantined)}")
-                for item in self._render_session_rows(top_q, now):
+                for item in self._render_session_rows(top_q, now, term_bin):
                     menu.append(item)
             if top_g:
                 if top_q:
                     menu.append(Gtk.SeparatorMenuItem())
                 self._add_insensitive(menu, f"EGRESS GROUNDED · {len(grounded)}")
-                for item in self._render_session_rows(top_g, now):
+                for item in self._render_session_rows(top_g, now, term_bin):
                     menu.append(item)
             if overflow:
                 more_parent = Gtk.MenuItem(label=f"  More locked sessions ({len(overflow)})")
                 more_menu = Gtk.Menu()
-                for item in self._render_session_rows(overflow[:20], now):
+                for item in self._render_session_rows(overflow[:20], now, term_bin):
                     more_menu.append(item)
                 if len(overflow) > 20:
                     self._add_insensitive(more_menu, f"… and {len(overflow) - 20} more (use CLI `egress-guard unlock`)")

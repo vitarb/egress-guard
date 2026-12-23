@@ -35,6 +35,7 @@ type SessionQuarantineRecord struct {
 	Tool       string   `json:"tool,omitempty"`
 	RuleIDs    []string `json:"rule_ids,omitempty"`
 	Workspace  string   `json:"workspace,omitempty"`
+	CWD        string   `json:"cwd,omitempty"`
 	WindowID   string   `json:"window_id,omitempty"`
 	WindowKind string   `json:"window_kind,omitempty"` // "x11"
 	BlockedAt  string   `json:"blocked_at"`
@@ -123,6 +124,12 @@ func (e *Engine) backfillQuarantineNav(harness, sessionID, cwd string) {
 			changed = true
 		}
 	}
+	if rec.CWD == "" {
+		if cleanCWD := sanitizeLocalCWD(cwd); cleanCWD != "" {
+			rec.CWD = cleanCWD
+			changed = true
+		}
+	}
 	if changed {
 		if p := e.sessionQuarantinePath(harness, sessionID); p != "" {
 			writeJSONAtomic(p, rec)
@@ -154,6 +161,12 @@ func (e *Engine) quarantineSessionDetailed(harness, sessionID, reason, tool, rul
 				changed = true
 			}
 		}
+		if existing.CWD == "" {
+			if cleanCWD := sanitizeLocalCWD(cwd); cleanCWD != "" {
+				existing.CWD = cleanCWD
+				changed = true
+			}
+		}
 		if changed {
 			writeJSONAtomic(p, existing)
 		}
@@ -173,6 +186,7 @@ func (e *Engine) quarantineSessionDetailed(harness, sessionID, reason, tool, rul
 		Tool:       sanitizeToolLabel(tool),
 		RuleIDs:    extractSafeRuleIDs(rules),
 		Workspace:  ws,
+		CWD:        sanitizeLocalCWD(cwd),
 		WindowID:   wid,
 		WindowKind: wkind,
 		BlockedAt:  time.Now().UTC().Format(time.RFC3339),

@@ -179,11 +179,14 @@ func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
 	for _, r := range locked {
 		byID[r.SessionID] = r
 	}
-	if byID["agy-conv-1"].Summary != "Blocked SSN in prompt" || byID["agy-conv-1"].HarnessDisplay != "Antigravity" || byID["agy-conv-1"].WindowID != "23075691" {
+	if byID["agy-conv-1"].Summary != "Blocked SSN in prompt" || byID["agy-conv-1"].HarnessDisplay != "Antigravity" || byID["agy-conv-1"].WindowID != "23075691" || byID["agy-conv-1"].CWD != dir {
 		t.Fatalf("unexpected quarantined projection: %+v", byID["agy-conv-1"])
 	}
-	if byID[sidTaint].Summary != "Saw payment card" || byID[sidTaint].HarnessDisplay != "OpenCode" || byID[sidTaint].WindowID != "23075691" {
+	if byID[sidTaint].Summary != "Saw payment card" || byID[sidTaint].HarnessDisplay != "OpenCode" || byID[sidTaint].WindowID != "23075691" || byID[sidTaint].CWD != dir {
 		t.Fatalf("unexpected grounded projection: %+v", byID[sidTaint])
+	}
+	if sanitizeLocalCWD("relative/path") != "" || sanitizeLocalCWD("/tmp/bad\npath") != "" {
+		t.Fatalf("sanitizeLocalCWD accepted invalid path")
 	}
 
 	// Verify scoped unlock clears ONLY the selected (harness, mode) even when session IDs collide!

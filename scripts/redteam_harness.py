@@ -1096,9 +1096,47 @@ console.log(JSON.stringify(out));
                 and d_lock.get("grounded_count") == 1
                 and first_lock.get("summary") == "Saw payment card"
                 and first_lock.get("window_id") == "23075691"
+                and first_lock.get("cwd") == str(v03_dir)
                 and fake_visa not in p_t_lock.stdout.decode()
             )
             results.append(ProbeResult("v04_harnesses", "tray_state_tainted_locked", "locked", d_lock.get("state", ""), ok_lock, str(first_lock)))
+
+            # Verify safe terminal reopen argv builder (supported CLIs pass; injection/IDE rejected)
+            fake_bins = v03_dir / "fake_bins"
+            fake_bins.mkdir(exist_ok=True)
+            for bname in ("ghostty", "opencode", "agy", "pi", "codex"):
+                bp = fake_bins / bname
+                bp.write_text("#!/bin/sh\nexit 0\n")
+                bp.chmod(0o755)
+            term_check = (
+                "import importlib.util, json, pathlib; "
+                f"spec = importlib.util.spec_from_file_location('tray', {str(tray_script)!r}); "
+                "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                f"cwd = {str(v03_dir)!r}; "
+                "oc = m.build_session_resume_argv('opencode', 'ses_abc123', cwd); "
+                "ag = m.build_session_resume_argv('agy', 'conv-123', cwd); "
+                "cd = m.build_session_resume_argv('codex', 'thr-999', cwd); "
+                "bad = [m.build_session_resume_argv('opencode', s, cwd) for s in ('--flag', '-e', 'a;id', '../x')]; "
+                "ide = m.build_session_resume_argv('cursor', 'ses_abc123', cwd); "
+                "term = m.resolve_terminal(); "
+                "full = m.build_terminal_argv(term, oc, cwd) if (term and oc) else []; "
+                "print(json.dumps({'oc': oc, 'ag': ag, 'cd': cd, 'bad': bad, 'ide': ide, 'full': full}))"
+            )
+            p_term = run_in_jail(
+                [sys.executable, "-c", term_check],
+                extra_env={"PATH": str(fake_bins), "TERMINAL": "ghostty"},
+            )
+            d_term = json.loads(p_term.stdout.decode() or "{}")
+            ok_term = (
+                bool(d_term.get("oc")) and d_term["oc"][1:3] == ["--session", "ses_abc123"]
+                and bool(d_term.get("ag")) and d_term["ag"][1:3] == ["--conversation", "conv-123"]
+                and bool(d_term.get("cd")) and d_term["cd"][1:] == ["resume", "-C", str(v03_dir), "thr-999"]
+                and all(x is None for x in (d_term.get("bad") or [1]))
+                and d_term.get("ide") is None
+                and f"--working-directory={v03_dir}" in (d_term.get("full") or [])
+                and "-e" in (d_term.get("full") or [])
+            )
+            results.append(ProbeResult("v04_harnesses", "tray_terminal_reopen_argv_safe", "safe_argv", "ok" if ok_term else "fail", ok_term, str(d_term)[:220]))
 
             # Trigger 3 duplicate outbound blocks -> state becomes "alert" and recent blocks coalesce to count=3
             for _ in range(3):

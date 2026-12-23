@@ -23,6 +23,7 @@ type GroundedSessionRecord struct {
 	RuleIDs    []string `json:"rule_ids,omitempty"`
 	Rules      string   `json:"rules"`
 	Workspace  string   `json:"workspace,omitempty"`
+	CWD        string   `json:"cwd,omitempty"`
 	WindowID   string   `json:"window_id,omitempty"`
 	WindowKind string   `json:"window_kind,omitempty"` // "x11"
 	GroundedAt string   `json:"grounded_at"`
@@ -135,6 +136,21 @@ func currentWindowTarget() (string, string) {
 		return wid, "x11"
 	}
 	return "", ""
+}
+
+// sanitizeLocalCWD validates an absolute local directory path stored privately in
+// 0600 cache files (used only as working directory when reopening a closed session
+// in a local terminal; never displayed in tray labels or notifications).
+func sanitizeLocalCWD(cwd string) string {
+	s := strings.TrimSpace(cwd)
+	if s == "" || len(s) > 1024 || strings.ContainsAny(s, "\x00\r\n") {
+		return ""
+	}
+	clean := filepath.Clean(s)
+	if !filepath.IsAbs(clean) {
+		return ""
+	}
+	return clean
 }
 
 func extractSafeRuleIDs(raw string) []string {
@@ -292,6 +308,12 @@ func (e *Engine) backfillGroundedNav(harness, sessionID, cwd string) {
 			changed = true
 		}
 	}
+	if rec.CWD == "" {
+		if cleanCWD := sanitizeLocalCWD(cwd); cleanCWD != "" {
+			rec.CWD = cleanCWD
+			changed = true
+		}
+	}
 	if changed {
 		if p := e.groundedSessionPath(harness, sessionID); p != "" {
 			writeJSONAtomic(p, rec)
@@ -331,6 +353,12 @@ func (e *Engine) GroundSessionEgressDetailed(harness, sessionID, reason, tool, r
 				changed = true
 			}
 		}
+		if existing.CWD == "" {
+			if cleanCWD := sanitizeLocalCWD(cwd); cleanCWD != "" {
+				existing.CWD = cleanCWD
+				changed = true
+			}
+		}
 		if changed {
 			writeJSONAtomic(p, existing)
 		}
@@ -352,6 +380,7 @@ func (e *Engine) GroundSessionEgressDetailed(harness, sessionID, reason, tool, r
 		RuleIDs:    ruleIDs,
 		Rules:      cleanQuarantineRules(rules),
 		Workspace:  ws,
+		CWD:        sanitizeLocalCWD(cwd),
 		WindowID:   wid,
 		WindowKind: wkind,
 		GroundedAt: time.Now().UTC().Format(time.RFC3339),
@@ -493,6 +522,7 @@ type LockedSession struct {
 	RuleIDs        []string `json:"rule_ids,omitempty"`
 	Tool           string   `json:"tool,omitempty"`
 	Workspace      string   `json:"workspace,omitempty"`
+	CWD            string   `json:"cwd,omitempty"`
 	WindowID       string   `json:"window_id,omitempty"`
 	WindowKind     string   `json:"window_kind,omitempty"`
 	LockedAt       string   `json:"locked_at"`
@@ -530,6 +560,7 @@ func (e *Engine) ListLockedSessions() ([]LockedSession, error) {
 			RuleIDs:        ruleIDs,
 			Tool:           sanitizeToolLabel(r.Tool),
 			Workspace:      r.Workspace,
+			CWD:            sanitizeLocalCWD(r.CWD),
 			WindowID:       sanitizeWindowID(r.WindowID),
 			WindowKind:     r.WindowKind,
 			LockedAt:       r.BlockedAt,
@@ -552,6 +583,7 @@ func (e *Engine) ListLockedSessions() ([]LockedSession, error) {
 			RuleIDs:        ruleIDs,
 			Tool:           sanitizeToolLabel(r.Tool),
 			Workspace:      r.Workspace,
+			CWD:            sanitizeLocalCWD(r.CWD),
 			WindowID:       sanitizeWindowID(r.WindowID),
 			WindowKind:     r.WindowKind,
 			LockedAt:       r.GroundedAt,
