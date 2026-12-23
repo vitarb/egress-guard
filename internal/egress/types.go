@@ -55,13 +55,44 @@ type Finding struct {
 	Source      string  `json:"source,omitempty"`
 }
 
+// Structured fixed-vocabulary reason codes for incomplete scans and policy blocks.
+const (
+	ReasonPolicyBlock           = "policy.block"
+	ReasonSessionGrounded       = "session.egress-grounded"
+	ReasonSessionQuarantined    = "session.quarantined"
+	ReasonHookDeadlineExceeded  = "hook.deadline_exceeded"
+	ReasonContainerSizeCap      = "container.size_cap"
+	ReasonContainerReadError    = "container.read_error"
+	ReasonArchiveExpansionCap   = "archive.expansion_cap"
+	ReasonArchiveMemberCap      = "archive.member_cap"
+	ReasonArchiveDepthCap       = "archive.depth_cap"
+	ReasonArchiveEncrypted      = "archive.encrypted"
+	ReasonArchiveUnreadable     = "archive.unreadable"
+	ReasonPDFSuspectedEncrypted = "pdf.suspected_encrypted"
+	ReasonPDFToTextMissing      = "pdf.pdftotext_missing"
+	ReasonPDFExtractTimeout     = "pdf.extract_timeout"
+	ReasonPDFExtractFailed      = "pdf.extract_failed"
+	ReasonPDFNoTextLayer        = "pdf.no_text_layer"
+	ReasonPDFOCRCapped          = "pdf.ocr_capped"
+	ReasonPDFRenderFailed       = "pdf.render_failed"
+	ReasonMediaHelperUnavail    = "media.helper_unavailable"
+	ReasonMediaExtractFailed    = "media.extract_failed"
+	ReasonMediaPartialExtract   = "media.partial_extract"
+	ReasonMediaImageBudget      = "media.image_budget"
+	ReasonUploadSizeCap         = "upload.size_cap"
+	ReasonUploadReadError       = "upload.read_error"
+	ReasonUploadDeadline        = "upload.deadline_exceeded"
+	ReasonUploadExtractFailed   = "upload.extract_failed"
+)
+
 // ContentResult represents the composable outcome of scanning a buffer, file, or container.
 // Expected coverage limits (encrypted archive/PDF, extraction caps, unavailable pdftotext)
-// populate Incomplete and Warnings rather than returning operational errors.
+// populate Incomplete, ReasonCode, and Warnings rather than returning operational errors.
 type ContentResult struct {
 	Findings      []Finding
 	Warnings      []string
 	Incomplete    bool
+	ReasonCode    string
 	Suppressed    bool
 	ContainsPDF   bool
 	ContainsMedia bool
@@ -76,6 +107,9 @@ const (
 func (r *ContentResult) Merge(other ContentResult) {
 	if other.Incomplete {
 		r.Incomplete = true
+		if r.ReasonCode == "" && other.ReasonCode != "" {
+			r.ReasonCode = other.ReasonCode
+		}
 	}
 	if other.Suppressed {
 		r.Suppressed = true

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"hash/crc32"
 	"net"
 	"os"
@@ -407,5 +408,75 @@ func TestMediaHelperContractSymlinkEscapeAndUploadHooks(t *testing.T) {
 	h2 := computePolicyHash(cfg1)
 	if h1 == h2 {
 		t.Fatalf("expected PolicyHash to invalidate when media manifest changes (both %s)", h1)
+	}
+}
+
+func TestOCRImageBudgetOnlyChargesUncachedExtraction(t *testing.T) {
+	wsDir := t.TempDir()
+
+	// Build 7 distinct clean PNGs (unique harmless text metadata or pixels).
+	cleanEntries := make(map[string][]byte, 8)
+	cleanEntries["word/document.xml"] = []byte(`<w:document><w:body><w:p><w:r><w:t>Report</w:t></w:r></w:p></w:body></w:document>`)
+	for i := 0; i < 7; i++ {
+		cleanEntries[fmt.Sprintf("word/media/img%d.png", i)] = RenderSyntheticTextPNG([]string{fmt.Sprintf("clean-slide-%d", i)})
+	}
+	sevenImgDocx := buildTestZIP(t, cleanEntries, false)
+
+	// 1. Without an OCR helper configured, 7 clean workspace images MUST NOT trigger media.image_budget.
+	engNoHelper := NewEngine(testConfig(t))
+	resNoHelper, err := engNoHelper.ScanContent(context.Background(), sevenImgDocx, wsDir, "slides.docx", "", ScanOptions{
+		Profile:       ProfileCloudSession,
+		ScanMedia:     true,
+		MediaImageCap: 6,
+		MediaDedup:    newMediaDedupCache(),
+	})
+	if err != nil || resNoHelper.Incomplete {
+		t.Fatalf("7 clean images without OCR helper must not hit image budget: incomplete=%v reason=%q warnings=%v err=%v",
+			resNoHelper.Incomplete, resNoHelper.ReasonCode, resNoHelper.Warnings, err)
+	}
+
+	// Spin up a clean mock UDS OCR helper returning harmless text.
+	sockPath := startMockMediaUDS(t, func(req mediaExtractRequest) mediaExtractResponse {
+		return mediaExtractResponse{
+			OK:          true,
+			ExtractorID: "mock-budget",
+			Lines:       []string{"harmless diagram label"},
+		}
+	})
+
+	cfgHelper := testConfig(t)
+	cfgHelper.Policy.MediaSocket = sockPath
+	engHelper := NewEngine(cfgHelper)
+
+	// 2. Repeated identical clean image 8 times with OCR helper -> deduped, charged once, completes cleanly!
+	samePNG := RenderSyntheticTextPNG([]string{"logo"})
+	dupEntries := map[string][]byte{
+		"word/document.xml": []byte(`<w:document><w:body><w:p><w:r><w:t>Logo</w:t></w:r></w:p></w:body></w:document>`),
+	}
+	for i := 0; i < 8; i++ {
+		dupEntries[fmt.Sprintf("word/media/logo%d.png", i)] = samePNG
+	}
+	dupDocx := buildTestZIP(t, dupEntries, false)
+	resDup, err := engHelper.ScanContent(context.Background(), dupDocx, wsDir, "logos.docx", "", ScanOptions{
+		Profile:       ProfileCloudSession,
+		ScanMedia:     true,
+		MediaImageCap: 6,
+		MediaDedup:    newMediaDedupCache(),
+	})
+	if err != nil || resDup.Incomplete {
+		t.Fatalf("8 identical deduped images must not exhaust 6-image hook budget: incomplete=%v reason=%q warnings=%v err=%v",
+			resDup.Incomplete, resDup.ReasonCode, resDup.Warnings, err)
+	}
+
+	// 3. 7 distinct uncached images with OCR helper -> exceeds 6-image hook budget with typed ReasonMediaImageBudget!
+	resCap, err := engHelper.ScanContent(context.Background(), sevenImgDocx, wsDir, "slides.docx", "", ScanOptions{
+		Profile:       ProfileCloudSession,
+		ScanMedia:     true,
+		MediaImageCap: 6,
+		MediaDedup:    newMediaDedupCache(),
+	})
+	if err != nil || !resCap.Incomplete || resCap.ReasonCode != ReasonMediaImageBudget {
+		t.Fatalf("7 distinct uncached images must return Incomplete + %s, got incomplete=%v reason=%q err=%v",
+			ReasonMediaImageBudget, resCap.Incomplete, resCap.ReasonCode, err)
 	}
 }

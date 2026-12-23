@@ -230,10 +230,11 @@ async function sanitizeMessageLike(
   item: any,
   kind: "context" | "request",
   cwd: string | undefined,
+  sessionId?: string,
 ): Promise<{ changed: boolean; value: any }> {
   if (typeof item === "string") {
     if (!item.trim()) return { changed: false, value: item };
-    const resp = await queryGuard({ kind, cwd, text: item });
+    const resp = await queryGuard({ session_id: sessionId || undefined, kind, cwd, text: item });
     if (resp.decision === "sanitize" || resp.decision === "block") {
       return {
         changed: true,
@@ -247,7 +248,7 @@ async function sanitizeMessageLike(
   }
   const txt = extractText(item);
   if (!txt.trim()) return { changed: false, value: item };
-  const resp = await queryGuard({ kind, cwd, text: txt });
+  const resp = await queryGuard({ session_id: sessionId || undefined, kind, cwd, text: txt });
   if (resp.decision !== "sanitize" && resp.decision !== "block") {
     return { changed: false, value: item };
   }
@@ -275,11 +276,12 @@ async function sanitizeListField(
   arr: any[],
   kind: "context" | "request",
   cwd: string | undefined,
+  sessionId?: string,
 ): Promise<{ changed: boolean; items: any[] }> {
   let changed = false;
   const out: any[] = [];
   for (const el of arr) {
-    const res = await sanitizeMessageLike(el, kind, cwd);
+    const res = await sanitizeMessageLike(el, kind, cwd, sessionId);
     if (res.changed) changed = true;
     out.push(res.value);
   }
@@ -289,7 +291,9 @@ async function sanitizeListField(
 export default function (pi: any) {
   const managedLocal = loadManagedLocalEndpoints();
   const groundedSessions = new Set<string>();
-  const fallbackSessionId = `pi-${process.pid}`;
+  // Synthetic fallback ID when Pi does not expose a native session ID (explicitly tagged
+  // with `pid-` so tray/CLI launchers never attempt `pi --session` against it).
+  const fallbackSessionId = `pid-${process.pid}`;
 
   const getSessionId = (ctx: any): string => {
     const sid =
@@ -431,18 +435,19 @@ export default function (pi: any) {
   // 5. Expanded prompts, systemPrompt, & replayed history before cloud turn
   pi.on("context_with_system", async (event: any, ctx: any) => {
     if (!shouldGuard(ctx)) return undefined;
+    const sid = getSessionId(ctx);
     let changed = false;
     const patch: Record<string, any> = {};
 
     if (typeof event?.systemPrompt === "string" && event.systemPrompt.trim()) {
-      const sp = await sanitizeMessageLike(event.systemPrompt, "context", ctx?.cwd);
+      const sp = await sanitizeMessageLike(event.systemPrompt, "context", ctx?.cwd, sid);
       if (sp.changed) {
         changed = true;
         patch.systemPrompt = sp.value;
       }
     }
     if (Array.isArray(event?.messages)) {
-      const res = await sanitizeListField(event.messages, "context", ctx?.cwd);
+      const res = await sanitizeListField(event.messages, "context", ctx?.cwd, sid);
       if (res.changed) {
         changed = true;
         patch.messages = res.items;
@@ -454,6 +459,7 @@ export default function (pi: any) {
   // 6. Final defensive sweep across OpenAI Chat, OpenAI Responses, Anthropic, and Gemini schemas
   pi.on("before_provider_request", async (event: any, ctx: any) => {
     if (!shouldGuard(ctx)) return undefined;
+    const sid = getSessionId(ctx);
     const payload = event?.payload;
     if (!payload || typeof payload !== "object") return undefined;
 
@@ -463,13 +469,13 @@ export default function (pi: any) {
     for (const listKey of ["messages", "input", "contents"]) {
       const val = nextPayload[listKey];
       if (Array.isArray(val)) {
-        const res = await sanitizeListField(val, "request", ctx?.cwd);
+        const res = await sanitizeListField(val, "request", ctx?.cwd, sid);
         if (res.changed) {
           changed = true;
           nextPayload[listKey] = res.items;
         }
       } else if (typeof val === "string" && val.trim()) {
-        const res = await sanitizeMessageLike(val, "request", ctx?.cwd);
+        const res = await sanitizeMessageLike(val, "request", ctx?.cwd, sid);
         if (res.changed) {
           changed = true;
           nextPayload[listKey] = res.value;
@@ -481,13 +487,13 @@ export default function (pi: any) {
       const val = nextPayload[strOrObjKey];
       if (val === undefined || val === null) continue;
       if (Array.isArray(val)) {
-        const res = await sanitizeListField(val, "request", ctx?.cwd);
+        const res = await sanitizeListField(val, "request", ctx?.cwd, sid);
         if (res.changed) {
           changed = true;
           nextPayload[strOrObjKey] = res.items;
         }
       } else {
-        const res = await sanitizeMessageLike(val, "request", ctx?.cwd);
+        const res = await sanitizeMessageLike(val, "request", ctx?.cwd, sid);
         if (res.changed) {
           changed = true;
           nextPayload[strOrObjKey] = res.value;

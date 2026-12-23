@@ -5,43 +5,54 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestConfirmationsAreNotBlocks(t *testing.T) {
-	eng := NewEngine(testConfig(t))
-	cwd := t.TempDir()
-	codex := func(command string) string {
-		t.Helper()
-		raw, _ := json.Marshal(map[string]any{
-			"hook_event_name": "PreToolUse", "cwd": cwd, "tool_name": "Bash",
-			"tool_input": map[string]string{"command": command},
-		})
-		out, err := eng.HandleCodexHook(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(out)
+	cfg := testConfig(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dlDir := filepath.Join(home, "Downloads")
+	if err := os.MkdirAll(dlDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
+	imgPath := filepath.Join(dlDir, "receipt.png")
+	if err := os.WriteFile(imgPath, RenderSyntheticTextPNG([]string{"receipt"}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policy.SensitiveMediaDirs = []string{dlDir}
+	eng := NewEngine(cfg)
+
+	cwd := t.TempDir()
+	// Antigravity returns force_ask confirmation for unconfigured sensitive-dir media reads
+	// and MUST NOT log phantom blocks or inflate escalation counts.
 	for range 3 {
-		if out := codex("ls ~/.config/gh/"); out != "{}" {
-			t.Fatalf("unexpected Codex decision: %s", out)
-		}
 		raw, _ := json.Marshal(map[string]any{
 			"hookEventName": "PreToolUse", "cwd": cwd,
-			"toolCall": map[string]any{"name": "run_command", "args": map[string]string{"CommandLine": "ls ~/.config/gh/"}},
+			"toolCall": map[string]any{"name": "view_image", "args": map[string]string{"Path": imgPath}},
 		})
 		if out, err := eng.HandleAgyHook(raw); err != nil || !strings.Contains(string(out), `"decision":"force_ask"`) {
 			t.Fatalf("expected Agy confirmation, got %s, %v", out, err)
 		}
 	}
-	if out := codex("cat ~/.config/gh/hosts.yml"); !strings.Contains(out, `"permissionDecision":"deny"`) {
-		t.Fatalf("credential access must still be denied: %s", out)
+	if events, err := eng.ReadRecentEvents(20); err != nil || len(events) != 0 {
+		t.Fatalf("confirmations must not record block events, got %+v err=%v", events, err)
+	}
+
+	// Codex denies unconfigured sensitive-dir media reads and records a single typed block.
+	rawCodex, _ := json.Marshal(map[string]any{
+		"hook_event_name": "PreToolUse", "cwd": cwd, "tool_name": "Bash",
+		"tool_input": map[string]string{"command": "cat ~/.config/gh/hosts.yml"},
+	})
+	out, err := eng.HandleCodexHook(rawCodex)
+	if err != nil || !strings.Contains(string(out), `"permissionDecision":"deny"`) {
+		t.Fatalf("credential access must still be denied: %s err=%v", out, err)
 	}
 	events, err := eng.ReadRecentEvents(20)
 	if err != nil || len(events) != 1 || events[0].Decision != "deny" || events[0].RepeatCount != 1 || events[0].Urgency != "normal" {
-		t.Fatalf("expected just the first true denial, got %v, %v", events, err)
+		t.Fatalf("expected just the first true denial, got %+v, %v", events, err)
 	}
 }
 
@@ -233,5 +244,97 @@ func TestNotificationsZeroPIICooldownAndCriticalEscalation(t *testing.T) {
 	}
 	if evCodex.Harness != "Codex" || evCodex.Tool != "Bash" || evCodex.WindowID != "" {
 		t.Fatalf("unexpected Codex event: %+v", evCodex)
+	}
+}
+
+func TestStructuredEventTelemetryAndRotation(t *testing.T) {
+	cfg := testConfig(t)
+	t.Setenv("EGRESS_GUARD_NO_NOTIFY", "")
+	td := t.TempDir()
+	captureFile := filepath.Join(td, "notified.jsonl")
+	script := filepath.Join(td, "mock-notify.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncat >> "+captureFile+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policy.Notify = "on"
+	cfg.Policy.NotifyCommand = []string{script}
+	cfg.Policy.NotifyEscalateThreshold = 3
+	eng := NewEngine(cfg)
+
+	// 1. Concurrent same-second appends produce unique 128-bit IDs with zero corruption.
+	var wg sync.WaitGroup
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			eng.RecordAuditEvent("Codex", "UserPromptSubmit", "deny", "/home/"+"secretuser/private-proj", "", nil, "pii.ssn-contextual", EventMeta{
+				SessionID:   "ses-prompt-1",
+				ReasonCode:  ReasonPolicyBlock,
+				CmdBase:     "cat",
+				TargetExt:   ".pdf",
+				TargetBytes: int64(1024 * (idx + 1)),
+				HasBytes:    true,
+				ElapsedMS:   int64(42 + idx),
+				HasElapsed:  true,
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	// Silent AuditOnly events must NEVER emit desktop toasts or pollute escalation counters.
+	time.Sleep(120 * time.Millisecond)
+	if _, err := os.Stat(captureFile); err == nil {
+		t.Fatalf("silent AuditOnly events must not invoke notify_command")
+	}
+	evs, err := eng.ReadRecentEvents(50)
+	if err != nil || len(evs) != 12 {
+		t.Fatalf("expected 12 audit events, got %d err=%v", len(evs), err)
+	}
+	seenIDs := map[string]bool{}
+	for _, ev := range evs {
+		if len(ev.ID) != 32 || seenIDs[ev.ID] {
+			t.Fatalf("expected unique 32-hex ID, got %q", ev.ID)
+		}
+		seenIDs[ev.ID] = true
+		if !ev.AuditOnly || ev.SessionID != "ses-prompt-1" || ev.TargetExt != ".pdf" || ev.ElapsedMS == nil {
+			t.Fatalf("unexpected structured audit fields: %+v", ev)
+		}
+		// ShareableDiagnostic omits session_id, workspace paths, and saved prose.
+		diag := ev.ToShareableDiagnostic()
+		rawDiag, _ := json.Marshal(diag)
+		if strings.Contains(string(rawDiag), "secretuser") || strings.Contains(string(rawDiag), "ses-prompt-1") {
+			t.Fatalf("ShareableDiagnostic leaked local identity: %s", string(rawDiag))
+		}
+	}
+
+	// 2. Reading & ID lookup span rotated events.jsonl.1 + events.jsonl; ClearEvents removes both.
+	oldEv := NotifyEvent{
+		ID:         "11112222333344445555666677778888",
+		Timestamp:  time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339Nano),
+		Harness:    "Antigravity",
+		Event:      "PreToolUse",
+		Tool:       "run_command",
+		Workspace:  "repo-a",
+		Decision:   "incomplete",
+		Rules:      []string{"media.incomplete"},
+		ReasonCode: ReasonPDFExtractTimeout,
+	}
+	oldLine, _ := json.Marshal(oldEv)
+	if err := os.WriteFile(eng.eventsLogPath()+".1", append(oldLine, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	allEvs, err := eng.ReadRecentEvents(50)
+	if err != nil || len(allEvs) != 13 || allEvs[0].ID != oldEv.ID {
+		t.Fatalf("expected rotated .1 event to appear first (total 13), got %d err=%v", len(allEvs), err)
+	}
+	found, ambig, _, err := eng.FindEventByID("11112222")
+	if err != nil || ambig != 0 || found == nil || found.ReasonCode != ReasonPDFExtractTimeout {
+		t.Fatalf("expected prefix lookup across .1 rotation to succeed, got found=%+v ambig=%d err=%v", found, ambig, err)
+	}
+	if err := eng.ClearRecentEvents(); err != nil {
+		t.Fatalf("ClearRecentEvents failed: %v", err)
+	}
+	if _, err := os.Stat(eng.eventsLogPath() + ".1"); !os.IsNotExist(err) {
+		t.Fatalf("expected ClearEvents to remove rotated .1 file")
 	}
 }

@@ -81,18 +81,20 @@ func TestOpenCodeHookLifecycleAndUDS(t *testing.T) {
 		t.Fatalf("raw secret leaked in opencode tool_after: %+v", rAfter)
 	}
 
-	// 4. shell_before: env dump block, benign ls allow
+	// 4. shell_before: concrete credential file block, env/benign ls allow
 	rShellBad := eng.HandleOpenCodeHook(PiHookRequest{
-		Kind: "shell_before", CWD: dir, Text: "printenv",
+		Kind: "shell_before", CWD: dir, Text: "cat .env",
 	})
 	if rShellBad.Decision != "block" {
-		t.Fatalf("expected opencode shell_before printenv block, got %+v", rShellBad)
+		t.Fatalf("expected opencode shell_before cat .env block, got %+v", rShellBad)
 	}
-	rShellOK := eng.HandleOpenCodeHook(PiHookRequest{
-		Kind: "shell_before", CWD: dir, Text: "git status -s",
-	})
-	if rShellOK.Decision != "allow" {
-		t.Fatalf("benign opencode shell_before blocked: %+v", rShellOK)
+	for _, benign := range []string{"git status -s", "printenv", "export -p"} {
+		rShellOK := eng.HandleOpenCodeHook(PiHookRequest{
+			Kind: "shell_before", CWD: dir, Text: benign,
+		})
+		if rShellOK.Decision != "allow" {
+			t.Fatalf("benign opencode shell_before %q blocked: %+v", benign, rShellOK)
+		}
 	}
 
 	// 5. http_request: outbound cloud body block, clean allow
@@ -150,7 +152,7 @@ func TestOpenCodeHookLifecycleAndUDS(t *testing.T) {
 		t.Fatalf("dial uds: %v", err)
 	}
 	reqLine, _ := json.Marshal(PiHookRequest{
-		Harness: "opencode", Kind: "shell_before", CWD: dir, Text: "export -p",
+		Harness: "opencode", Kind: "shell_before", CWD: dir, Text: "cat /proc/self/environ",
 	})
 	_, _ = conn.Write(append(reqLine, '\n'))
 	line, err := bufio.NewReader(conn).ReadBytes('\n')
@@ -346,24 +348,26 @@ func TestCursorHookEvents(t *testing.T) {
 		t.Fatalf("expected continue:false on cursor .env attachment, got %v", m)
 	}
 
-	// beforeShellExecution: printenv -> deny, clean -> allow
+	// beforeShellExecution: concrete credential file -> deny, env/clean -> allow
 	pShellBad, _ := json.Marshal(map[string]any{
 		"hook_event_name": "beforeShellExecution",
 		"cwd":             dir,
-		"command":         "printenv",
+		"command":         "cat .env",
 	})
 	out, _ = eng.HandleCursorHook(pShellBad)
 	if m := parse(out); m["permission"] != "deny" {
-		t.Fatalf("expected permission:deny on cursor printenv, got %v", m)
+		t.Fatalf("expected permission:deny on cursor cat .env, got %v", m)
 	}
-	pShellOK, _ := json.Marshal(map[string]any{
-		"hook_event_name": "beforeShellExecution",
-		"cwd":             dir,
-		"command":         "go test ./...",
-	})
-	out, _ = eng.HandleCursorHook(pShellOK)
-	if m := parse(out); m["permission"] != "allow" {
-		t.Fatalf("clean cursor shell command blocked: %v", m)
+	for _, okCmd := range []string{"go test ./...", "printenv"} {
+		pShellOK, _ := json.Marshal(map[string]any{
+			"hook_event_name": "beforeShellExecution",
+			"cwd":             dir,
+			"command":         okCmd,
+		})
+		out, _ = eng.HandleCursorHook(pShellOK)
+		if m := parse(out); m["permission"] != "allow" {
+			t.Fatalf("clean cursor shell command %q blocked: %v", okCmd, m)
+		}
 	}
 
 	// beforeReadFile: .env path deny & secret content deny

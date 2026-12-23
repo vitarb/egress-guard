@@ -256,16 +256,19 @@ func (e *Engine) scanContainerBytes(ctx context.Context, kind string, data []byt
 	var res ContentResult
 	if ctx.Err() != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonHookDeadlineExceeded
 		res.Warnings = append(res.Warnings, fmt.Sprintf("container scan canceled: %s", relPath))
 		return res, nil
 	}
 	if depth > maxContainerDepth {
 		res.Incomplete = true
+		res.ReasonCode = ReasonArchiveDepthCap
 		res.Warnings = append(res.Warnings, fmt.Sprintf("nested archive depth cap (%d) exceeded: %s", maxContainerDepth, relPath))
 		return res, nil
 	}
 	if int64(len(data)) > maxContainerExpandedSize {
 		res.Incomplete = true
+		res.ReasonCode = ReasonContainerSizeCap
 		res.Warnings = append(res.Warnings, fmt.Sprintf("container exceeds %d MiB inspection cap: %s", maxContainerExpandedSize/(1024*1024), relPath))
 		return res, nil
 	}
@@ -315,6 +318,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonArchiveUnreadable
 		res.Warnings = append(res.Warnings, fmt.Sprintf("unreadable ZIP archive: %s", relPath))
 		return res, nil
 	}
@@ -339,6 +343,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 	for _, f := range zr.File {
 		if ctx.Err() != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonHookDeadlineExceeded
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive scan canceled: %s", relPath))
 			break
 		}
@@ -351,6 +358,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 		if !budget.takeMember() {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveMemberCap
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive member cap (%d) exceeded: %s", maxContainerMembers, relPath))
 			break
 		}
@@ -366,6 +376,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		// Encrypted ZIP entry cannot be inspected without password.
 		if f.Flags&0x1 != 0 {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveEncrypted
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("encrypted archive entry cannot be inspected: %s", relPath))
 			continue
 		}
@@ -373,6 +386,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		rc, oerr := f.Open()
 		if oerr != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveUnreadable
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("unreadable archive entry in %s", relPath))
 			continue
 		}
@@ -380,6 +396,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		_ = rc.Close()
 		if rerr != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveUnreadable
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive decompression error in %s", relPath))
 			if budget.remainingBytes() <= 0 {
 				break
@@ -388,6 +407,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 		if truncated {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveExpansionCap
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive expansion cap exceeded in %s", relPath))
 		}
 		if len(entryBytes) == 0 {
@@ -438,6 +460,7 @@ func (e *Engine) scanGZIPContainer(ctx context.Context, data []byte, repoRoot, r
 	gr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonArchiveUnreadable
 		res.Warnings = append(res.Warnings, fmt.Sprintf("unreadable gzip stream: %s", relPath))
 		return res, nil
 	}
@@ -446,11 +469,13 @@ func (e *Engine) scanGZIPContainer(ctx context.Context, data []byte, repoRoot, r
 	expanded, truncated, err := budget.readBounded(gr, maxContainerExpandedSize)
 	if err != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonArchiveUnreadable
 		res.Warnings = append(res.Warnings, fmt.Sprintf("gzip decompression error: %s", relPath))
 		return res, nil
 	}
 	if truncated {
 		res.Incomplete = true
+		res.ReasonCode = ReasonArchiveExpansionCap
 		res.Warnings = append(res.Warnings, fmt.Sprintf("gzip expansion cap exceeded: %s", relPath))
 	}
 	if len(expanded) == 0 {
@@ -482,6 +507,9 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 	for {
 		if ctx.Err() != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonHookDeadlineExceeded
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tar scan canceled: %s", relPath))
 			break
 		}
@@ -491,6 +519,9 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 		if err != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveUnreadable
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("unreadable tar archive: %s", relPath))
 			break
 		}
@@ -503,6 +534,9 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 		if !budget.takeMember() {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveMemberCap
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive member cap (%d) exceeded: %s", maxContainerMembers, relPath))
 			break
 		}
@@ -527,6 +561,9 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		entryBytes, truncated, rerr := budget.readBounded(tr, entryCap)
 		if rerr != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveUnreadable
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tar entry read error in %s", relPath))
 			if budget.remainingBytes() <= 0 {
 				break
@@ -535,6 +572,9 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 		if truncated {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonArchiveExpansionCap
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("tar expansion cap exceeded in %s", relPath))
 		}
 		if len(entryBytes) == 0 {
@@ -597,6 +637,7 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 
 	if bytes.Contains(data, []byte("/Encrypt")) {
 		res.Incomplete = true
+		res.ReasonCode = ReasonPDFSuspectedEncrypted
 		res.Warnings = append(res.Warnings, fmt.Sprintf("encrypted PDF cannot be inspected: %s", relPath))
 		return res, nil
 	}
@@ -604,6 +645,7 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 	pdfBin := ResolvePDFToText()
 	if pdfBin == "" {
 		res.Incomplete = true
+		res.ReasonCode = ReasonPDFToTextMissing
 		res.Warnings = append(res.Warnings, fmt.Sprintf("pdftotext unavailable; PDF content not inspected: %s", relPath))
 		return res, nil
 	}
@@ -622,6 +664,7 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonPDFExtractFailed
 		res.Warnings = append(res.Warnings, fmt.Sprintf("PDF extractor pipe setup failed: %s", relPath))
 		return res, nil
 	}
@@ -630,6 +673,7 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 
 	if err := cmd.Start(); err != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonPDFExtractFailed
 		res.Warnings = append(res.Warnings, fmt.Sprintf("PDF extractor failed to start: %s", relPath))
 		return res, nil
 	}
@@ -644,12 +688,19 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 
 	if truncated {
 		res.Incomplete = true
+		res.ReasonCode = ReasonContainerSizeCap
 		res.Warnings = append(res.Warnings, fmt.Sprintf("PDF extracted text exceeded %d MiB cap: %s", maxContainerExpandedSize/(1024*1024), relPath))
 	} else if pdfCtx.Err() != nil {
 		res.Incomplete = true
+		if ctx.Err() != nil {
+			res.ReasonCode = ReasonHookDeadlineExceeded
+		} else {
+			res.ReasonCode = ReasonPDFExtractTimeout
+		}
 		res.Warnings = append(res.Warnings, fmt.Sprintf("PDF text extraction timed out: %s", relPath))
 	} else if readErr != nil || waitErr != nil {
 		res.Incomplete = true
+		res.ReasonCode = ReasonPDFExtractFailed
 		res.Warnings = append(res.Warnings, fmt.Sprintf("PDF text extraction failed (encrypted or malformed): %s", relPath))
 	}
 
@@ -714,6 +765,7 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 		if !opts.ScanMedia || !e.IsMediaHelperConfigured() || ppmBin == "" {
 			if !hasAnyText {
 				res.Incomplete = true
+				res.ReasonCode = ReasonPDFNoTextLayer
 				res.Warnings = append(res.Warnings, fmt.Sprintf("PDF has no extractable text layer (likely scanned/image-only): %s", relPath))
 			}
 			return res, nil
@@ -729,12 +781,16 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 		if len(pagesToScan) > maxPages {
 			pagesToScan = pagesToScan[:maxPages]
 			res.Incomplete = true
+			res.ReasonCode = ReasonPDFOCRCapped
 			res.Warnings = append(res.Warnings, fmt.Sprintf("scanned PDF OCR capped at %d/%d image-only page(s): %s", maxPages, len(ocrPages), relPath))
 		}
 
 		tmpDir, terr := os.MkdirTemp("", "egress-pdf-ocr-*")
 		if terr != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonPDFRenderFailed
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("failed to create temp dir for PDF OCR: %s", relPath))
 			return res, nil
 		}
@@ -744,6 +800,9 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 		tmpPDF := filepath.Join(tmpDir, "in.pdf")
 		if werr := os.WriteFile(tmpPDF, data, 0o600); werr != nil {
 			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonPDFRenderFailed
+			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("failed to stage PDF for OCR: %s", relPath))
 			return res, nil
 		}
@@ -751,6 +810,9 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 		for _, pageNum := range pagesToScan {
 			if ctx.Err() != nil {
 				res.Incomplete = true
+				if res.ReasonCode == "" {
+					res.ReasonCode = ReasonHookDeadlineExceeded
+				}
 				res.Warnings = append(res.Warnings, fmt.Sprintf("scanned PDF OCR deadline exceeded on page %d: %s", pageNum, relPath))
 				break
 			}
@@ -764,12 +826,18 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 			}
 			if rerr := rcmd.Run(); rerr != nil {
 				res.Incomplete = true
+				if res.ReasonCode == "" {
+					res.ReasonCode = ReasonPDFRenderFailed
+				}
 				res.Warnings = append(res.Warnings, fmt.Sprintf("pdftoppm failed on page %d of %s", pageNum, relPath))
 				continue
 			}
 			matches, _ := filepath.Glob(outPrefix + "*.png")
 			if len(matches) == 0 {
 				res.Incomplete = true
+				if res.ReasonCode == "" {
+					res.ReasonCode = ReasonPDFRenderFailed
+				}
 				res.Warnings = append(res.Warnings, fmt.Sprintf("pdftoppm produced no image for page %d of %s", pageNum, relPath))
 				continue
 			}
@@ -777,6 +845,9 @@ func (e *Engine) scanPDFContainer(ctx context.Context, data []byte, repoRoot, re
 			_ = os.Remove(matches[0])
 			if perr != nil || len(pngBytes) == 0 || len(pngBytes) > maxMediaInputBytes {
 				res.Incomplete = true
+				if res.ReasonCode == "" {
+					res.ReasonCode = ReasonContainerSizeCap
+				}
 				res.Warnings = append(res.Warnings, fmt.Sprintf("rendered PDF page %d unreadable or >16 MiB: %s", pageNum, relPath))
 				continue
 			}

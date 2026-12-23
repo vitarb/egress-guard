@@ -3,9 +3,9 @@
 [![CI](https://github.com/vitarb/egress-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/vitarb/egress-guard/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Offline local egress firewall for coding agents, Git hooks, and CLI pipelines.**
+**Offline local accidental-disclosure guard for coding agents, Git hooks, and CLI pipelines.**
 
-Stops API keys, credentials, private PII, and sensitive documents from leaving your machine before cloud models or Git remotes ever see them. Ships as one static Go binary (`CGO_ENABLED=0`, ~2 ms clean path guard, zero network during scanning; `pre-push` optionally uses `gh` once per uncached GitHub remote to detect private repos and fails safe to `public-strict` offline).
+Inspects supported coding-agent hooks, Git pushes/commits, and outbound payload surfaces for recognizable credentials, private PII, and sensitive documents before they leave your machine. Ships as one static Go binary (`CGO_ENABLED=0`, ~2 ms clean path guard, zero network during scanning; `pre-push` optionally uses `gh` once per uncached GitHub remote to detect private repos and fails safe to `public-strict` offline).
 
 ![egress-guard architecture, live blocks, desktop alert, and Linux tray applet](docs/demo.png)
 
@@ -56,7 +56,7 @@ egress-guard doctor-check
 |---|---|
 | **Plain text & code** | Prompts, tool inputs/outputs, source files, logs, JSON, stdin (including UTF-16, NUL-byte, and zero-width Unicode evasion) |
 | **File paths** | Credential files, SSH/PGP keys, cloud/DB configs, `.env*`, `/proc/*/environ` (canonical `EvalSymlinks` resolution) |
-| **Shell commands** | POSIX shell AST (`mvdan.cc/sh/v3`): sensitive reads, env dumps, nested `sh -c`/`eval`, pipes to `xargs`, `curl`/`scp` file uploads, substitutions, globs, inline scripts |
+| **Shell commands** | POSIX shell AST (`mvdan.cc/sh/v3`): concrete sensitive reads, nested `sh -c`/`eval`, pipes to `xargs`, `curl`/`scp` file uploads, substitutions, dotfile/sensitive-dir globs, inline file-read scripts |
 | **Images & metadata** | Pure-Go PNG (`tEXt`/`iTXt`/`zTXt`/`eXIf`), JPEG/TIFF/WebP EXIF/GPS/XMP, GIF comments (zero external deps); optional CPU `PP-OCRv6-tiny` OCR + `zxing-cpp` QR/PDF417 barcodes |
 | **Archives & Office docs** | ZIP, JAR, TAR, GZIP, `.tar.gz`, DOCX, XLSX, PPTX, ODT, ODS, ODP — member paths, XML text runs (split-run safe), attributes, `.rels` links, and recursively embedded images |
 | **PDFs** | Extractable text via local `pdftotext` plus page-aware `pdftoppm` OCR on image-only pages when the optional media helper is installed |
@@ -264,7 +264,8 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
   - **Quarantined** (Antigravity / Claude Code): locks the next cloud turn when unsent transcript history still holds a blocked prompt or leaked output (start `/new` or `/clear`).
   - **Grounded** (`taint_on_ingest = true`, `ground_on_tripwire = true`): grounds outbound network tools (`websearch`, `webfetch`, cloud `subagent`, remote MCPs, outbound `curl`/`scp`/`gh`) after a local session reads sensitive data or any session trips an outbound block, while local tools keep working normally.
   - Inspect or clear either lock in one command: `egress-guard unlock` (or `--json`), `egress-guard unlock [--harness NAME] [--mode quarantined|grounded] <session-id>`, or `egress-guard unlock --all`.
-- Inspect recent blocks with `egress-guard events [-n 20] [--json] [--clear]`. Confirmation prompts stay in the harness and do not count toward retry alerts. For example, Antigravity can ask before opening an image that could not be scanned. Codex denies that read and records a block.
+- Inspect recent blocks with `egress-guard events [-n 20] [--verbose] [--json] [--clear]`. Blocked user prompts are logged as silent `audit_only` entries (no desktop toast, no retry-escalation increment, and no red tray alert). Confirmation prompts stay in the harness and do not count toward retry alerts.
+- Investigate any recorded incident or locked session in a fresh, read-only interactive agent chat via `egress-guard investigate [--latest | --event-id ID | --session-id ID] [--harness NAME] [--model MODEL] [--print-prompt | --print-diagnostic | --print-argv | --probe]`. Configure defaults in `policy.toml` (`investigate_harness`, `investigate_model`, `investigate_workdir`, `investigate_command`).
 
 ### Desktop Notifications & Linux System Tray (Optional)
 
@@ -272,14 +273,51 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 - **Portable Linux system tray applet** ([egress-guard-tray.py](integrations/tray/egress-guard-tray.py), [systemd example](examples/egress-guard-tray.service.example)):
   - 4-state shield icon (**Armed** / **Paused** / **Locked** / **Recent Alert**), auto-selecting GTK3 `StatusIcon` (X11/i3bar/XFCE/Polybar) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
   - Top-level **Pause / Disable Guard** submenu (`15m`, `1h`, or until re-enabled) with one-click **Resume Protection** when paused (auto-reverts on timed expiry; Git hooks stay active).
-  - Groups `QUARANTINED` and `EGRESS GROUNDED` sessions with fixed-vocabulary summaries, hard menu height caps + overflow submenu (never overflows the screen), and coalesced `RECENT BLOCKS`.
-  - Per-session submenu: **`Jump to Window · Workspace N`** (`i3`/`sway`/`wmctrl`) when the terminal is live, automatic **`Open Session in Terminal`** (`$TERMINAL` / standard Linux terminals) when the window is closed, and direct one-click scoped **`Unlock Egress`** / **`Clear Quarantine`**.
+  - Groups `QUARANTINED` and `EGRESS GROUNDED` sessions with fixed-vocabulary summaries, compact top-level and overflow row caps with bounded label widths, and coalesced `RECENT BLOCKS`.
+  - Open any recent block or locked session submenu (works on both X11 and Wayland/SNI) to see a plain-English explanation, typed inspection cause and latency, one-click **`Investigate with <Harness>`** (opens a fresh read-only diagnostic chat in your terminal), **`Jump to Window · Workspace N`** (`i3`/`sway`/`wmctrl`) or **`Open Session in Terminal`**, **`Copy Diagnostic Summary`** (shareable fixed-vocabulary JSON), and scoped **`Unlock Egress`** / **`Clear Quarantine`**.
 
 ---
 
 ## Threat Model
 
-`egress-guard` stops **accidental leaks** and **realistic prompt-injection tricks** (disguised shell reads, secret-bearing documents, deleted Git history tokens). Arbitrary custom encoding inside an unsandboxed shell is out of scope for static DLP — keep confidential work inside a network-isolated sandbox (`bwrap --unshare-net`).
+`egress-guard` is a local accidental-disclosure prevention tool. It inspects supported agent, Git, and outbound data surfaces for recognizable sensitive content and concrete protected resources.
+
+Its design prioritizes effective protection with low friction for ordinary development work. An agent with unrestricted shell access cannot be contained by enumerating shell commands, language APIs, or possible ways to access process state.
+
+### Enforcement principles
+
+- Block recognized secrets, configured private canaries, and high-confidence sensitive data at supported inspection boundaries.
+- Protect concrete credential files, private key material, and operator-controlled guard state.
+- Inspect explicit document reads, attachments, uploads, and outbound payloads using bounded resource budgets.
+- Preserve session quarantine where a harness retains sensitive history, and ground external egress after confirmed sensitive ingestion or an outbound policy violation.
+- Keep ordinary local discovery, configuration, debugging, and build operations usable.
+- Treat incomplete inspection separately from detected sensitive content. An incomplete operation may require confirmation or denial without automatically grounding the entire session.
+
+### Deliberately excluded heuristics
+
+Environment-variable access is permitted. This includes environment listing (`env`, `printenv`, `export`, `declare`, `typeset`, `set`), variable reads and writes, shell declarations, and language environment APIs (`os.environ`, `process.env`). Do not add command-name blocks, variable-name allowlists, or source-code substring checks for these operations.
+
+Concrete protected files such as `/proc/*/environ` and `.env*` remain subject to file policy. Recognized sensitive values remain subject to content inspection wherever the harness exposes them.
+
+Do not block an operation solely because it mentions a configuration directory (e.g., `ls ~/.config/...`), matches a hypothetical sensitive filename on an empty local glob, imports a network library, or passes a file argument to a general-purpose interpreter.
+
+### Requirements for new blocking rules
+
+Every new blocking rule must identify:
+
+1. The concrete disclosure or protected resource it addresses.
+2. The inspection boundary where enforcement is effective.
+3. A realistic disclosure fixture that the rule prevents.
+4. Representative benign workflows that remain permitted.
+5. The behavior when inspection is unavailable or incomplete.
+
+Reject rules whose main effect is to interrupt ordinary workflows without materially reducing accidental disclosure.
+
+### Limitations
+
+Hook capabilities vary between harnesses. Some cannot intercept tool results before they enter model context. Unrecognized sensitive values and arbitrary behavior inside an unrestricted shell remain outside the guarantees of static inspection.
+
+Use environment isolation, least-privilege credentials, and enforced network isolation (`bwrap --unshare-net`) when stronger containment is required.
 
 ## Testing
 

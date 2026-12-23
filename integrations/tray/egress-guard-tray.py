@@ -12,15 +12,17 @@ Supports both Linux tray protocols automatically:
   - X11 window managers (i3bar, XFCE, Polybar, awesome, bspwm): Gtk.StatusIcon (XEmbed)
 
 Security & UX guarantees:
-  - Layered strictly on `egress-guard unlock --json`, `events --json`, and `pause`/`resume`;
-    never reads `pii-private.toml`, transcripts, window titles, or raw secrets.
-  - Strict top-level height caps (max 5 locked sessions + overflow submenu; max 4
-    coalesced recent block rows) so menus stay compact and never overflow the screen.
+  - Layered strictly on `egress-guard unlock --json`, `events --json`, `pause`/`resume`, and
+    `investigate --probe/--print-diagnostic`; never reads `pii-private.toml`, transcripts,
+    window titles, or raw secrets.
+  - Strict top-level height caps (max 5 locked sessions + capped overflow submenu; max 4
+    coalesced recent block rows with bounded label widths) so menus stay compact.
+  - Portable GTK submenus on every locked session and recent block (work across both X11
+    `Gtk.StatusIcon` and Wayland/SNI) with plain-English explanation, one-click
+    `Investigate with <Harness>`, `Jump to Window` / `Open Session in Terminal`, and
+    `Copy Diagnostic Summary`.
   - Operator pause/disable submenu (`15m`, `1h`, or until re-enabled) with one-click
     top-level `Resume Protection` when paused; Git hooks always remain active.
-  - Per-session scoped unlock (`--harness` + `--mode`) directly in each session submenu.
-  - Jump-to-window when live (`i3`/`sway`/`wmctrl`), falling back to opening the session
-    in a local terminal (`$TERMINAL` / standard Linux terminals) when the window is closed.
   - Event-driven via Gio inotify monitors + single one-shot expiry timer (no 30s poll).
 """
 
@@ -36,6 +38,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import textwrap
 import warnings
 from typing import Any
 
@@ -44,10 +47,14 @@ from typing import Any
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 ALERT_WINDOW_SECONDS = 300
+COALESCE_WINDOW_SECONDS = 300
 MAX_TOP_LOCKED = 5
+MAX_OVERFLOW_LOCKED = 12
 MAX_RECENT_GROUPS = 4
-EVENTS_TAIL_LIMIT = 30
+MAX_MENU_LINE_CHARS = 74
+EVENTS_TAIL_LIMIT = 40
 RE_SAFE_SESSION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+RE_SYNTHETIC_PI_SESSION = re.compile(r"^(?:pid-|pi-)[0-9]+$")
 TERMINAL_FALLBACKS = (
     "x-terminal-emulator",
     "ghostty",
@@ -266,10 +273,100 @@ def friendly_rule_label(rule_id: str) -> str:
     return "Policy block"
 
 
+def sanitize_menu_text(text: str) -> str:
+    cleaned = "".join(ch if (ord(ch) >= 0x20 and ord(ch) != 0x7F) else " " for ch in str(text or ""))
+    return " ".join(cleaned.split())
+
+
+def truncate_label(text: str, max_len: int = MAX_MENU_LINE_CHARS) -> str:
+    s = sanitize_menu_text(text)
+    if len(s) <= max_len:
+        return s
+    return s[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def wrap_menu_lines(text: str, width: int = 62, max_lines: int = 2) -> list[str]:
+    s = sanitize_menu_text(text)
+    if not s:
+        return []
+    lines = textwrap.wrap(s, width=width, break_long_words=True, break_on_hyphens=False)
+    if len(lines) <= max_lines:
+        return lines
+    kept = lines[:max_lines]
+    kept[-1] = truncate_label(kept[-1], max_len=width)
+    return kept
+
+
+def format_bytes_compact(n: Any) -> str:
+    if not isinstance(n, int) or n < 0:
+        return ""
+    if n < 1024:
+        return f"{n} B"
+    if n < 1024 * 1024:
+        return f"{n / 1024:.0f} KB"
+    return f"{n / (1024 * 1024):.1f} MB"
+
+
+def is_synthetic_session_id(sid: str) -> bool:
+    return bool(RE_SYNTHETIC_PI_SESSION.match(sid.strip()))
+
+
+def normalize_harness_key(raw: str) -> str:
+    h = str(raw or "").strip().lower()
+    mapping = {
+        "antigravity": "agy",
+        "agy": "agy",
+        "claude code": "claude",
+        "claude-code": "claude",
+        "claude": "claude",
+        "gemini cli": "gemini",
+        "gemini-cli": "gemini",
+        "gemini": "gemini",
+        "codex": "codex",
+        "opencode": "opencode",
+        "pi": "pi",
+    }
+    return mapping.get(h, h)
+
+
+def friendly_reason_label(reason_code: str) -> str:
+    rc = reason_code.strip().lower()
+    mapping = {
+        "hook.deadline_exceeded": "Inspect timeout",
+        "pdf.extract_timeout": "PDF timeout",
+        "pdf.suspected_encrypted": "Encrypted PDF",
+        "pdf.tool_missing": "pdftotext missing",
+        "pdf.ocr_unconfigured": "Scanned PDF (no OCR)",
+        "pdf.page_cap": "PDF page cap",
+        "archive.expansion_cap": "Archive size cap",
+        "archive.member_cap": "Archive member cap",
+        "archive.depth_cap": "Archive depth cap",
+        "archive.encrypted": "Encrypted archive",
+        "archive.unreadable": "Unreadable archive",
+        "media.image_budget": "Image OCR cap",
+        "media.helper_unconfigured": "Unscanned image",
+        "media.helper_timeout": "OCR timeout",
+        "media.helper_error": "OCR error",
+        "media.pixel_cap": "Image size cap",
+        "media.animated_cap": "Animated image",
+        "upload.size_cap": "Upload size cap",
+        "upload.unreadable": "Unreadable upload",
+        "session.grounded": "Session grounded",
+        "session.quarantined": "Session quarantined",
+    }
+    return mapping.get(rc, "")
+
+
 def friendly_event_label(ev: dict[str, Any]) -> str:
     rules = [str(r) for r in (ev.get("rules") or []) if r]
     tool = str(ev.get("tool") or "").strip().lower()
     decision = str(ev.get("decision") or "").strip().lower()
+    reason_code = str(ev.get("reason_code") or "").strip().lower()
+    audit_only = bool(ev.get("audit_only"))
+
+    if audit_only:
+        base = friendly_rule_label(rules[0]) if rules else "Prompt"
+        return f"{base} (prompt)"
     if decision == "grounded" or (rules and rules[0] == "session.egress-grounded"):
         if "search" in tool:
             return "Web search grounded"
@@ -278,31 +375,70 @@ def friendly_event_label(ev: dict[str, Any]) -> str:
         if tool in ("shell", "bash", "run_command"):
             return "Network shell grounded"
         return "Outbound tool grounded"
+    if decision == "incomplete" or reason_code in (
+        "hook.deadline_exceeded",
+        "pdf.extract_timeout",
+        "pdf.suspected_encrypted",
+        "pdf.tool_missing",
+        "pdf.ocr_unconfigured",
+        "pdf.page_cap",
+        "archive.expansion_cap",
+        "archive.member_cap",
+        "archive.depth_cap",
+        "archive.encrypted",
+        "archive.unreadable",
+        "media.image_budget",
+        "media.helper_unconfigured",
+        "media.helper_timeout",
+        "media.helper_error",
+        "media.pixel_cap",
+        "media.animated_cap",
+        "upload.size_cap",
+        "upload.unreadable",
+    ):
+        rc_lbl = friendly_reason_label(reason_code)
+        if rc_lbl:
+            return rc_lbl
     if rules:
         return friendly_rule_label(rules[0])
     return "Policy block"
 
 
-def coalesce_events(events: list[dict[str, Any]], max_groups: int = MAX_RECENT_GROUPS) -> list[dict[str, Any]]:
-    """Collapse consecutive/equivalent burst events (newest-first) before truncating."""
+def coalesce_events(
+    events: list[dict[str, Any]],
+    max_groups: int = MAX_RECENT_GROUPS,
+    window_seconds: int = COALESCE_WINDOW_SECONDS,
+) -> list[dict[str, Any]]:
+    """Collapse equivalent burst events (newest-first) while keeping distinct sessions/causes separate."""
     if not events:
         return []
-    # Events from CLI are oldest-first; walk newest-first and merge equivalent adjacent/near items.
     groups: list[dict[str, Any]] = []
     for ev in reversed(events):
         harness = str(ev.get("harness") or "Agent")
         ws = str(ev.get("workspace") or "")
-        tool = str(ev.get("tool") or ev.get("event") or "")
+        sid = str(ev.get("session_id") or "").strip()
+        event_name = str(ev.get("event") or "")
+        tool = str(ev.get("tool") or "")
         decision = str(ev.get("decision") or "")
-        rules_key = tuple(sorted(str(r) for r in (ev.get("rules") or [])))
+        rules_list = [str(r) for r in (ev.get("rules") or []) if r]
+        primary_rule = rules_list[0] if rules_list else ""
+        reason_code = str(ev.get("reason_code") or "").strip()
         wid = str(ev.get("window_id") or "").strip()
-        key = (harness, ws, tool, decision, rules_key, wid)
+        audit_only = bool(ev.get("audit_only"))
+        ts_str = str(ev.get("timestamp") or "")
+        ts_dt = parse_rfc3339(ts_str)
+        key = (harness, ws, sid, event_name, tool, decision, primary_rule, reason_code, wid, audit_only)
 
         matched = None
         for g in groups:
-            if g["_key"] == key:
-                matched = g
-                break
+            if g["_key"] != key:
+                continue
+            g_ts = g.get("_ts")
+            if g_ts is not None and ts_dt is not None:
+                if abs((g_ts - ts_dt).total_seconds()) > window_seconds:
+                    continue
+            matched = g
+            break
         if matched is not None:
             matched["count"] += 1
             if ev.get("urgency") == "critical":
@@ -314,13 +450,24 @@ def coalesce_events(events: list[dict[str, Any]], max_groups: int = MAX_RECENT_G
         groups.append(
             {
                 "_key": key,
-                "timestamp": str(ev.get("timestamp") or ""),
+                "_ts": ts_dt,
+                "id": str(ev.get("id") or "").strip(),
+                "timestamp": ts_str,
                 "harness": harness,
                 "workspace": ws,
+                "session_id": sid,
+                "event": event_name,
                 "tool": tool,
                 "decision": decision,
                 "label": friendly_event_label(ev),
-                "rules": list(rules_key),
+                "rules": rules_list,
+                "reason_code": reason_code,
+                "cmd_base": str(ev.get("cmd_base") or "").strip(),
+                "target_ext": str(ev.get("target_ext") or "").strip(),
+                "target_bytes": ev.get("target_bytes") if isinstance(ev.get("target_bytes"), int) else None,
+                "elapsed_ms": ev.get("elapsed_ms") if isinstance(ev.get("elapsed_ms"), int) else None,
+                "summary": str(ev.get("summary") or "").strip(),
+                "audit_only": audit_only,
                 "urgency": str(ev.get("urgency") or "normal"),
                 "window_id": wid,
                 "count": 1,
@@ -328,6 +475,7 @@ def coalesce_events(events: list[dict[str, Any]], max_groups: int = MAX_RECENT_G
         )
     for g in groups:
         g.pop("_key", None)
+        g.pop("_ts", None)
     return groups
 
 
@@ -498,11 +646,11 @@ def safe_existing_cwd(cwd: str) -> str | None:
 def build_session_resume_argv(harness: str, session_id: str, cwd: str = "") -> list[str] | None:
     """Build a direct, shell-free argv to inspect a session in its native CLI harness.
 
-    Never unlocks the session and never passes an auto-prompt. Rejects any session ID
-    that does not match a strict alphanumeric-leading allowlist so flags cannot be injected.
+    Never unlocks the session and never passes an auto-prompt. Rejects synthetic fallback IDs
+    and any session ID that does not match a strict alphanumeric-leading allowlist.
     """
     sid = session_id.strip()
-    if not RE_SAFE_SESSION_ID.match(sid):
+    if not RE_SAFE_SESSION_ID.match(sid) or is_synthetic_session_id(sid):
         return None
 
     h = harness.strip().lower()
@@ -622,11 +770,234 @@ def compact_remaining(ts: str, now: dt.datetime) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
+def resolve_investigate_label(probe: dict[str, Any], source_harness: str = "") -> str | None:
+    """Pick the investigator display label for a specific incident or locked session."""
+    if not isinstance(probe, dict) or not probe:
+        return None
+    if probe.get("has_custom_command"):
+        return str(probe.get("default_display") or "Custom Command")
+
+    configured = normalize_harness_key(str(probe.get("configured_harness") or "auto"))
+    available = [str(x).strip().lower() for x in (probe.get("available") or []) if x]
+    display_names = probe.get("display_names") if isinstance(probe.get("display_names"), dict) else {}
+
+    if configured and configured != "auto":
+        if configured in available:
+            return str(display_names.get(configured) or probe.get("default_display") or configured)
+        return None
+
+    src = normalize_harness_key(source_harness)
+    if src and src in available:
+        return str(display_names.get(src) or src)
+    default_disp = str(probe.get("default_display") or "").strip()
+    return default_disp or None
+
+
+def open_investigate_in_terminal(eg_bin: str, extra_args: list[str]) -> bool:
+    """Launch `egress-guard investigate ...` inside the user's terminal from a neutral directory."""
+    term_bin = resolve_terminal()
+    if not term_bin:
+        return False
+    abs_bin = find_user_binary(eg_bin) or eg_bin
+    home_dir = str(pathlib.Path.home())
+    full_argv = build_terminal_argv(term_bin, [abs_bin, "investigate", *extra_args], home_dir)
+    env = os.environ.copy()
+    env["PATH"] = augmented_path()
+    try:
+        subprocess.Popen(
+            full_argv,
+            cwd=home_dir,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def build_shareable_diagnostic_text(eg_bin: str, ev: dict[str, Any]) -> str:
+    """Return strictly sanitized fixed-vocabulary diagnostic JSON via Go CLI (or safe local fallback)."""
+    ev_id = str(ev.get("id") or "").strip()
+    if ev_id:
+        try:
+            res = subprocess.run(
+                [eg_bin, "investigate", "--event-id", ev_id, "--print-diagnostic"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                return res.stdout.strip()
+        except Exception:
+            pass
+
+    fallback: dict[str, Any] = {
+        "timestamp": str(ev.get("timestamp") or ""),
+        "harness": str(ev.get("harness") or ""),
+        "event": str(ev.get("event") or ""),
+        "decision": str(ev.get("decision") or ""),
+    }
+    if ev.get("tool"):
+        fallback["tool"] = str(ev["tool"])
+    if ev.get("rules"):
+        fallback["rules"] = [str(r) for r in ev["rules"] if r]
+    if ev.get("reason_code"):
+        fallback["reason_code"] = str(ev["reason_code"])
+    if ev.get("cmd_base"):
+        fallback["cmd_base"] = str(ev["cmd_base"])
+    if ev.get("target_ext"):
+        fallback["target_ext"] = str(ev["target_ext"])
+    if isinstance(ev.get("target_bytes"), int):
+        fallback["target_bytes"] = ev["target_bytes"]
+    if isinstance(ev.get("elapsed_ms"), int):
+        fallback["elapsed_ms"] = ev["elapsed_ms"]
+    if ev.get("summary"):
+        fallback["explanation"] = sanitize_menu_text(str(ev["summary"]))
+    return json.dumps(fallback, indent=2)
+
+
+def copy_to_clipboard(text: str, Gtk: Any = None, Gdk: Any = None) -> bool:
+    """Copy sanitized diagnostic text using the active display backend's clipboard helper or GTK fallback."""
+    payload = text.encode("utf-8")
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        try:
+            res = subprocess.run(
+                ["wl-copy"],
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+    if shutil.which("xclip"):
+        try:
+            res = subprocess.run(
+                ["xclip", "-selection", "clipboard"],
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+    if shutil.which("xsel"):
+        try:
+            res = subprocess.run(
+                ["xsel", "--clipboard", "--input"],
+                input=payload,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0:
+                return True
+        except Exception:
+            pass
+    if Gtk is not None and Gdk is not None:
+        try:
+            cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            cb.set_text(text, -1)
+            cb.store()
+            return True
+        except Exception:
+            pass
+    return False
+
+
+def build_event_submenu_model(
+    ev: dict[str, Any],
+    snap: dict[str, Any],
+    term_bin: str | None,
+) -> dict[str, Any]:
+    """Build a pure, headless-testable submenu structure for a coalesced recent event."""
+    summary = str(ev.get("summary") or "").strip()
+    if not summary:
+        summary = f"{ev.get('label', 'Policy block')} in {ev.get('harness', 'Agent')}"
+    summary_lines = wrap_menu_lines(summary, width=60, max_lines=2)
+
+    meta_lines: list[str] = []
+    rules = [str(r) for r in (ev.get("rules") or []) if r]
+    if rules:
+        meta_lines.append(truncate_label(f"Rule     {', '.join(rules[:2])}", 64))
+    rc = str(ev.get("reason_code") or "").strip()
+    if rc and rc != "policy.block":
+        meta_lines.append(truncate_label(f"Cause    {rc}", 64))
+
+    ctx_parts: list[str] = []
+    if ev.get("cmd_base"):
+        ctx_parts.append(str(ev["cmd_base"]))
+    if ev.get("target_ext"):
+        ctx_parts.append(str(ev["target_ext"]))
+    size_str = format_bytes_compact(ev.get("target_bytes"))
+    if size_str:
+        ctx_parts.append(size_str)
+    if isinstance(ev.get("elapsed_ms"), int):
+        ctx_parts.append(f"{ev['elapsed_ms']}ms")
+    if ctx_parts:
+        meta_lines.append(truncate_label(f"Context  {' · '.join(ctx_parts)}", 64))
+
+    sid = str(ev.get("session_id") or "").strip()
+    if sid:
+        meta_lines.append(truncate_label(f"Session  {short_session_tag(sid)}", 64))
+
+    ev_id = str(ev.get("id") or "").strip()
+    probe = snap.get("investigate_probe") or {}
+    inv_label = resolve_investigate_label(probe, str(ev.get("harness") or ""))
+    investigate_verb = "Investigate latest with" if int(ev.get("count") or 1) > 1 else "Investigate with"
+
+    investigate_action: dict[str, Any]
+    if not ev_id:
+        investigate_action = {"enabled": False, "label": "Investigate unavailable (legacy event)", "args": []}
+    elif not term_bin or not inv_label:
+        investigate_action = {"enabled": False, "label": "Investigate unavailable (no terminal/harness)", "args": []}
+    else:
+        investigate_action = {
+            "enabled": True,
+            "label": truncate_label(f"{investigate_verb} {inv_label}", 60),
+            "args": ["--event-id", ev_id],
+        }
+
+    wid = str(ev.get("window_id") or "").strip()
+    live_windows = snap.get("live_windows") or {}
+    win_meta = live_windows.get(wid) if wid else None
+    nav_action: dict[str, Any] | None = None
+    if win_meta is not None:
+        ws_lbl = str(win_meta.get("workspace_label") or "Window")
+        nav_action = {"kind": "jump", "label": truncate_label(f"Jump to Window · {ws_lbl}", 60), "wid": wid, "meta": win_meta}
+    elif term_bin and sid and build_session_resume_argv(str(ev.get("harness") or ""), sid):
+        nav_action = {
+            "kind": "open_session",
+            "label": "Open Session in Terminal",
+            "harness": str(ev.get("harness") or ""),
+            "sid": sid,
+        }
+
+    return {
+        "summary_lines": summary_lines,
+        "meta_lines": meta_lines,
+        "investigate": investigate_action,
+        "nav": nav_action,
+    }
+
+
 def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_windows: bool = True) -> dict[str, Any]:
     now = now or dt.datetime.now(dt.timezone.utc)
     ok_lock, locked = run_cli_json(eg_bin, ["unlock", "--json"])
     ok_ev, raw_events = run_cli_json(eg_bin, ["events", "--json", "-n", str(EVENTS_TAIL_LIMIT)])
     ok_pause, pause_obj = run_cli_json_obj(eg_bin, ["pause", "--status", "--json"])
+    ok_probe, probe_obj = run_cli_json_obj(eg_bin, ["investigate", "--probe", "--json"])
 
     cli_ok = ok_lock and ok_ev and ok_pause
     wm_kind, live_windows = query_live_windows() if resolve_windows else ("none", {})
@@ -645,9 +1016,13 @@ def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_win
                 pause_expires_in = max(2, rem + 2)
 
     # Determine newest alert timestamp and next one-shot expiry time (seconds).
+    # Silent audit-only events (e.g. blocked user prompts) stay in recent history
+    # without turning the tray icon red.
     recent_alert = False
     alert_expires_in: int | None = None
     for ev in reversed(raw_events):
+        if ev.get("audit_only"):
+            continue
         parsed = parse_rfc3339(str(ev.get("timestamp", "")))
         if parsed is None:
             continue
@@ -699,6 +1074,7 @@ def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_win
         "alert_expires_in": next_expiry,
         "wm_kind": wm_kind,
         "live_windows": live_windows,
+        "investigate_probe": probe_obj if ok_probe else {},
         "quarantined": quarantined,
         "grounded": grounded,
         "locked": ordered_locked,
@@ -771,14 +1147,105 @@ def run_self_test(eg_bin: str) -> int:
     if not snap["ok"] or snap["state"] not in ("ok", "paused", "locked", "alert"):
         print(f"FAIL: unexpected state {snap}", file=sys.stderr)
         return 1
-    # Verify unsafe session IDs are always rejected by terminal launcher builder.
-    for bad_sid in ("", "--dangerously-skip-permissions", "-e", "ses;id", "../etc/passwd"):
-        if build_session_resume_argv("opencode", bad_sid) is not None:
-            print(f"FAIL: unsafe session_id accepted: {bad_sid!r}", file=sys.stderr)
+    # Verify unsafe and synthetic session IDs are rejected by terminal launcher builder.
+    for bad_sid in ("", "--dangerously-skip-permissions", "-e", "ses;id", "../etc/passwd", "pid-12345", "pi-98765"):
+        if build_session_resume_argv("pi", bad_sid) is not None or build_session_resume_argv("opencode", bad_sid) is not None:
+            print(f"FAIL: unsafe or synthetic session_id accepted: {bad_sid!r}", file=sys.stderr)
             return 1
     if build_session_resume_argv("cursor", "valid-123") is not None:
         print("FAIL: IDE-only harness unexpectedly built CLI argv", file=sys.stderr)
         return 1
+
+    # Verify coalesce_events keeps distinct sessions and reason_codes separate and preserves newest ID/rule order.
+    sample_events = [
+        {
+            "id": "aaa111",
+            "timestamp": "2026-04-12T10:00:00Z",
+            "harness": "Codex",
+            "workspace": "proj",
+            "session_id": "ses-1",
+            "event": "PreToolUse",
+            "tool": "Bash",
+            "decision": "incomplete",
+            "rules": ["media.incomplete", "z.extra"],
+            "reason_code": "archive.expansion_cap",
+            "summary": "Archive exceeded 16 MiB cap.",
+        },
+        {
+            "id": "bbb222",
+            "timestamp": "2026-04-12T10:01:00Z",
+            "harness": "Codex",
+            "workspace": "proj",
+            "session_id": "ses-1",
+            "event": "PreToolUse",
+            "tool": "Bash",
+            "decision": "incomplete",
+            "rules": ["media.incomplete", "z.extra"],
+            "reason_code": "archive.expansion_cap",
+            "summary": "Archive exceeded 16 MiB cap (newer).",
+        },
+        {
+            "id": "ccc333",
+            "timestamp": "2026-04-12T10:01:30Z",
+            "harness": "Codex",
+            "workspace": "proj",
+            "session_id": "ses-2",
+            "event": "PreToolUse",
+            "tool": "Bash",
+            "decision": "incomplete",
+            "rules": ["media.incomplete"],
+            "reason_code": "pdf.extract_timeout",
+            "summary": "PDF extraction timed out.",
+        },
+    ]
+    grouped = coalesce_events(sample_events, max_groups=4)
+    if len(grouped) != 2 or grouped[0]["id"] != "ccc333" or grouped[1]["id"] != "bbb222" or grouped[1]["count"] != 2:
+        print(f"FAIL: unexpected coalesce_events result: {grouped}", file=sys.stderr)
+        return 1
+    if grouped[1]["rules"] != ["media.incomplete", "z.extra"]:
+        print(f"FAIL: coalesce_events did not preserve rule order: {grouped[1]['rules']}", file=sys.stderr)
+        return 1
+
+    # Verify resolve_investigate_label honors configured > source > default preference.
+    mock_probe = {
+        "configured_harness": "auto",
+        "available": ["agy", "codex"],
+        "display_names": {"agy": "Antigravity", "codex": "Codex"},
+        "default_harness": "agy",
+        "default_display": "Antigravity",
+    }
+    if resolve_investigate_label(mock_probe, "Codex") != "Codex":
+        print("FAIL: resolve_investigate_label should prefer originating harness when auto", file=sys.stderr)
+        return 1
+    if resolve_investigate_label({**mock_probe, "configured_harness": "agy"}, "Codex") != "Antigravity":
+        print("FAIL: resolve_investigate_label should honor explicit configured harness", file=sys.stderr)
+        return 1
+    if resolve_investigate_label({**mock_probe, "configured_harness": "claude"}, "Codex") is not None:
+        print("FAIL: missing configured harness should return None", file=sys.stderr)
+        return 1
+
+    # Verify submenu model stays bounded on hostile long/control-char strings.
+    model = build_event_submenu_model(
+        {
+            **grouped[1],
+            "summary": "Bad\n\ttext " + ("X" * 200),
+            "rules": ["file.dotenv"],
+        },
+        {"investigate_probe": mock_probe, "live_windows": {}},
+        "/usr/bin/xterm",
+    )
+    if not model["investigate"]["enabled"] or "Investigate latest with Codex" != model["investigate"]["label"]:
+        print(f"FAIL: unexpected submenu model: {model}", file=sys.stderr)
+        return 1
+    if any("\n" in ln or len(ln) > 64 for ln in model["summary_lines"]):
+        print(f"FAIL: unbounded submenu summary lines: {model['summary_lines']}", file=sys.stderr)
+        return 1
+
+    ok_probe, probe_obj = run_cli_json_obj(eg_bin, ["investigate", "--probe", "--json"])
+    if not ok_probe or "available" not in probe_obj:
+        print(f"FAIL: investigate --probe --json failed: {probe_obj}", file=sys.stderr)
+        return 1
+
     icon_dir = materialize_svg_icons()
     for state_name in ICON_SVGS:
         if not (icon_dir / f"egress-guard-{state_name}.svg").is_file():
@@ -793,10 +1260,12 @@ class EgressTrayApp:
         import gi
 
         gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
         gi.require_version("GdkPixbuf", "2.0")
-        from gi.repository import GdkPixbuf, Gio, GLib, Gtk
+        from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 
         self.Gtk = Gtk
+        self.Gdk = Gdk
         self.Gio = Gio
         self.GLib = GLib
         self.GdkPixbuf = GdkPixbuf
@@ -876,7 +1345,7 @@ class EgressTrayApp:
         # 1. Primary navigation: focus live window, or open session in a terminal if closed.
         if win_meta is not None:
             ws_lbl = str(win_meta.get("workspace_label") or "Window")
-            jump_item = Gtk.MenuItem(label=f"Jump to Window · {ws_lbl}")
+            jump_item = Gtk.MenuItem(label=truncate_label(f"Jump to Window · {ws_lbl}", 60))
             jump_item.connect("activate", lambda _w, w=wid, m=win_meta, k=wm_kind: focus_resolved_window(k, w, m))
             sub.append(jump_item)
         elif term_bin and build_session_resume_argv(harness_key, sid, cwd):
@@ -886,6 +1355,15 @@ class EgressTrayApp:
             sub.append(open_item)
         else:
             self._add_insensitive(sub, "Window unavailable")
+
+        inv_label = resolve_investigate_label(self.snapshot.get("investigate_probe") or {}, harness_key)
+        if term_bin and inv_label and sid:
+            inv_args = ["--session-id", sid]
+            if harness_key:
+                inv_args += ["--source-harness", harness_key]
+            inv_item = Gtk.MenuItem(label=truncate_label(f"Investigate with {inv_label}", 60))
+            inv_item.connect("activate", lambda _w, a=inv_args: open_investigate_in_terminal(self.eg_bin, a))
+            sub.append(inv_item)
 
         sub.append(Gtk.SeparatorMenuItem())
 
@@ -902,9 +1380,72 @@ class EgressTrayApp:
         sub.append(Gtk.SeparatorMenuItem())
 
         # 3. Compact sanitized details footer (never displays raw cwd or secrets).
-        self._add_insensitive(sub, f"Session   {short_session_tag(sid)}")
+        self._add_insensitive(sub, truncate_label(f"Session   {short_session_tag(sid)}", 64))
         if rule_ids:
-            self._add_insensitive(sub, f"Rule      {', '.join(rule_ids[:2])}")
+            self._add_insensitive(sub, truncate_label(f"Rule      {', '.join(rule_ids[:2])}", 64))
+
+        row.set_submenu(sub)
+        return row
+
+    def _build_event_item(self, ev: dict[str, Any], now: dt.datetime, term_bin: str | None) -> Any:
+        Gtk = self.Gtk
+        harness = str(ev.get("harness") or "Agent")
+        ws = str(ev.get("workspace") or "")
+        lbl = str(ev.get("label") or "Policy block")
+        cnt = f" ×{ev['count']}" if int(ev.get("count") or 1) > 1 else ""
+        age = compact_age(str(ev.get("timestamp") or ""), now)
+        urg = "!" if ev.get("urgency") == "critical" else ""
+        parts = [harness]
+        if ws and ws != "session":
+            parts.append(ws)
+        parts.append(f"{lbl}{cnt}")
+        if age:
+            parts.append(age)
+        row_text = truncate_label("  " + ("[! ] " if urg else "") + " · ".join(parts), MAX_MENU_LINE_CHARS)
+        row = Gtk.MenuItem(label=row_text)
+
+        model = build_event_submenu_model(ev, self.snapshot, term_bin)
+        sub = Gtk.Menu()
+        for ln in model["summary_lines"]:
+            self._add_insensitive(sub, ln)
+        if model["meta_lines"]:
+            sub.append(Gtk.SeparatorMenuItem())
+            for ln in model["meta_lines"]:
+                self._add_insensitive(sub, ln)
+
+        sub.append(Gtk.SeparatorMenuItem())
+        inv = model["investigate"]
+        if inv["enabled"]:
+            inv_item = Gtk.MenuItem(label=inv["label"])
+            inv_item.connect("activate", lambda _w, a=inv["args"]: open_investigate_in_terminal(self.eg_bin, a))
+            sub.append(inv_item)
+        else:
+            self._add_insensitive(sub, inv["label"])
+
+        nav = model["nav"]
+        if nav is not None:
+            if nav["kind"] == "jump":
+                wm_kind = self.snapshot["wm_kind"]
+                jump_item = Gtk.MenuItem(label=nav["label"])
+                jump_item.connect(
+                    "activate",
+                    lambda _w, w=nav["wid"], m=nav["meta"], k=wm_kind: focus_resolved_window(k, w, m),
+                )
+                sub.append(jump_item)
+            elif nav["kind"] == "open_session":
+                open_item = Gtk.MenuItem(label=nav["label"])
+                open_item.connect(
+                    "activate",
+                    lambda _w, h=nav["harness"], s=nav["sid"]: open_session_in_terminal(h, s),
+                )
+                sub.append(open_item)
+
+        copy_item = Gtk.MenuItem(label="Copy Diagnostic Summary")
+        copy_item.connect(
+            "activate",
+            lambda _w, e=ev: copy_to_clipboard(build_shareable_diagnostic_text(self.eg_bin, e), self.Gtk, self.Gdk),
+        )
+        sub.append(copy_item)
 
         row.set_submenu(sub)
         return row
@@ -920,7 +1461,7 @@ class EgressTrayApp:
         for rec, lbl in zip(records, base_labels):
             if counts[lbl] > 1:
                 lbl = f"{lbl} · #{short_session_tag(str(rec.get('session_id') or ''))}"
-            items.append(self._build_session_item(rec, f"  {lbl}", term_bin))
+            items.append(self._build_session_item(rec, truncate_label(f"  {lbl}", MAX_MENU_LINE_CHARS), term_bin))
         return items
 
     def _build_menu(self) -> Any:
@@ -980,10 +1521,13 @@ class EgressTrayApp:
             if overflow:
                 more_parent = Gtk.MenuItem(label=f"  More locked sessions ({len(overflow)})")
                 more_menu = Gtk.Menu()
-                for item in self._render_session_rows(overflow[:20], now, term_bin):
+                for item in self._render_session_rows(overflow[:MAX_OVERFLOW_LOCKED], now, term_bin):
                     more_menu.append(item)
-                if len(overflow) > 20:
-                    self._add_insensitive(more_menu, f"… and {len(overflow) - 20} more (use CLI `egress-guard unlock`)")
+                if len(overflow) > MAX_OVERFLOW_LOCKED:
+                    self._add_insensitive(
+                        more_menu,
+                        f"… and {len(overflow) - MAX_OVERFLOW_LOCKED} more (use CLI `egress-guard unlock`)",
+                    )
                 more_parent.set_submenu(more_menu)
                 menu.append(more_parent)
             if not top_q and not top_g:
@@ -994,30 +1538,8 @@ class EgressTrayApp:
         events = snap["events"]
         if events:
             self._add_insensitive(menu, "RECENT BLOCKS")
-            live_windows = snap["live_windows"]
-            wm_kind = snap["wm_kind"]
             for ev in events:
-                harness = ev["harness"]
-                ws = ev["workspace"]
-                lbl = ev["label"]
-                cnt = f" ×{ev['count']}" if ev["count"] > 1 else ""
-                age = compact_age(ev["timestamp"], now)
-                urg = "!" if ev["urgency"] == "critical" else ""
-                parts = [harness]
-                if ws and ws != "session":
-                    parts.append(ws)
-                parts.append(f"{lbl}{cnt}")
-                if age:
-                    parts.append(age)
-                row_text = "  " + ("[! ] " if urg else "") + " · ".join(parts)
-                item = Gtk.MenuItem(label=row_text)
-                wid = ev["window_id"]
-                win_meta = live_windows.get(wid) if wid else None
-                if win_meta is not None:
-                    item.connect("activate", lambda _w, w=wid, m=win_meta, k=wm_kind: focus_resolved_window(k, w, m))
-                else:
-                    item.set_sensitive(False)
-                menu.append(item)
+                menu.append(self._build_event_item(ev, now, term_bin))
 
             clear_ev = Gtk.MenuItem(label="Clear Recent Events")
             clear_ev.connect("activate", lambda _w: self._do_clear_events())

@@ -69,6 +69,10 @@ type containerCacheEntry struct {
 	blocked          []Finding
 	incomplete       bool
 	incompleteReason string
+	reasonCode       string
+	targetExt        string
+	targetBytes      int64
+	hasBytes         bool
 }
 
 type mediaDedupCache struct {
@@ -325,6 +329,11 @@ func (e *Engine) CheckMediaHealth(ctx context.Context) MediaHealthInfo {
 	}
 }
 
+func mediaDedupKey(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
 func (e *Engine) extractImageViaHelper(ctx context.Context, raw []byte, dedup *mediaDedupCache) (mediaExtractResponse, bool, error) {
 	var zero mediaExtractResponse
 	if !e.IsMediaHelperConfigured() {
@@ -333,8 +342,7 @@ func (e *Engine) extractImageViaHelper(ctx context.Context, raw []byte, dedup *m
 	if len(raw) > maxMediaInputBytes {
 		return zero, true, fmt.Errorf("image exceeds 16 MiB cap")
 	}
-	sum := sha256.Sum256(raw)
-	key := hex.EncodeToString(sum[:16])
+	key := mediaDedupKey(raw)
 	if dedup != nil {
 		dedup.mu.Lock()
 		if cached, ok := dedup.items[key]; ok {
@@ -431,6 +439,7 @@ func (e *Engine) scanImageBytes(ctx context.Context, kind string, data []byte, r
 	meta := extractImageMetadata(kind, data)
 	if meta.Truncated {
 		res.Incomplete = true
+		res.ReasonCode = ReasonMediaPartialExtract
 		res.Warnings = append(res.Warnings, fmt.Sprintf("image metadata truncated (>%d KiB): %s", maxImageMetaBytes/1024, relPath))
 	}
 	for _, w := range meta.Warnings {
@@ -473,8 +482,28 @@ func (e *Engine) scanImageBytes(ctx context.Context, kind string, data []byte, r
 		return res, nil
 	}
 
-	if budget != nil && !budget.takeMediaImage(opts.MediaImageCap) {
+	// Only charge the OCR image budget for actual uncached helper extractions.
+	if !e.IsMediaHelperConfigured() {
+		if opts.RequireMedia {
+			res.Incomplete = true
+			res.ReasonCode = ReasonMediaHelperUnavail
+			res.Warnings = append(res.Warnings, fmt.Sprintf("media OCR/barcode helper not configured for %s (run `egress-guard setup-media`)", relPath))
+		} else {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("media OCR/barcode helper not configured; scanned metadata only: %s", relPath))
+		}
+		return res, nil
+	}
+
+	isCached := false
+	if opts.MediaDedup != nil {
+		key := mediaDedupKey(data)
+		opts.MediaDedup.mu.Lock()
+		_, isCached = opts.MediaDedup.items[key]
+		opts.MediaDedup.mu.Unlock()
+	}
+	if !isCached && budget != nil && !budget.takeMediaImage(opts.MediaImageCap) {
 		res.Incomplete = true
+		res.ReasonCode = ReasonMediaImageBudget
 		res.Warnings = append(res.Warnings, fmt.Sprintf("image inspection budget exceeded: %s", relPath))
 		return res, nil
 	}
@@ -483,6 +512,7 @@ func (e *Engine) scanImageBytes(ctx context.Context, kind string, data []byte, r
 	if !configured {
 		if opts.RequireMedia {
 			res.Incomplete = true
+			res.ReasonCode = ReasonMediaHelperUnavail
 			res.Warnings = append(res.Warnings, fmt.Sprintf("media OCR/barcode helper not configured for %s (run `egress-guard setup-media`)", relPath))
 		} else {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("media OCR/barcode helper not configured; scanned metadata only: %s", relPath))
@@ -491,11 +521,17 @@ func (e *Engine) scanImageBytes(ctx context.Context, kind string, data []byte, r
 	}
 	if herr != nil {
 		res.Incomplete = true
+		if ctx.Err() != nil {
+			res.ReasonCode = ReasonHookDeadlineExceeded
+		} else {
+			res.ReasonCode = ReasonMediaExtractFailed
+		}
 		res.Warnings = append(res.Warnings, fmt.Sprintf("media extraction failed for %s: %v", relPath, herr))
 		return res, nil
 	}
 	if resp.Incomplete || resp.TruncatedFrames || (meta.MultiFrame && meta.FrameCount > maxMultiFrameInspect) {
 		res.Incomplete = true
+		res.ReasonCode = ReasonMediaPartialExtract
 		res.Warnings = append(res.Warnings, fmt.Sprintf("partial media extraction (frame/dimension/output cap) for %s", relPath))
 	}
 

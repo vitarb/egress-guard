@@ -357,3 +357,61 @@ func TestPauseResumeHooksAndAntiTamper(t *testing.T) {
 		t.Fatalf("expected expired paused.json to be removed, err=%v", err)
 	}
 }
+
+func TestPluginIncompleteDoesNotGroundSession(t *testing.T) {
+	cfg := testConfig(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dlDir := filepath.Join(home, "Downloads")
+	if err := os.MkdirAll(dlDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	imgPath := filepath.Join(dlDir, "scan.png")
+	if err := os.WriteFile(imgPath, RenderSyntheticTextPNG([]string{"note"}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Policy.SensitiveMediaDirs = []string{dlDir}
+	eng := NewEngine(cfg)
+
+	ws := t.TempDir()
+	// Pi incomplete media read blocks the single tool call WITHOUT grounding the session.
+	piResp := eng.HandlePiHook(PiHookRequest{
+		SessionID: "ses-pi-inc",
+		Kind:      "tool_call",
+		CWD:       ws,
+		ToolName:  "read",
+		Args:      map[string]any{"path": imgPath},
+	})
+	if piResp.Decision != "block" || piResp.Grounded {
+		t.Fatalf("expected Pi incomplete read to block without grounding, got %+v", piResp)
+	}
+	if _, grounded := eng.IsSessionEgressGrounded("pi", "ses-pi-inc"); grounded {
+		t.Fatalf("Pi session MUST NOT be grounded after an incomplete media inspection")
+	}
+
+	// OpenCode incomplete media read blocks the single tool call WITHOUT grounding the session.
+	ocResp := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: "ses-oc-inc",
+		Kind:      "tool_before",
+		CWD:       ws,
+		ToolName:  "read",
+		Args:      map[string]any{"filePath": imgPath},
+	})
+	if ocResp.Decision != "block" || ocResp.Grounded {
+		t.Fatalf("expected OpenCode incomplete read to block without grounding, got %+v", ocResp)
+	}
+	if _, grounded := eng.IsSessionEgressGrounded("opencode", "ses-oc-inc"); grounded {
+		t.Fatalf("OpenCode session MUST NOT be grounded after an incomplete media inspection")
+	}
+	// Subsequent benign websearch stays allowed.
+	wsResp := eng.HandleOpenCodeHook(PiHookRequest{
+		SessionID: "ses-oc-inc",
+		Kind:      "tool_egress",
+		CWD:       ws,
+		ToolName:  "websearch",
+		Args:      map[string]any{"query": "golang context deadline"},
+	})
+	if wsResp.Decision != "allow" {
+		t.Fatalf("benign websearch after incomplete read should remain allowed, got %+v", wsResp)
+	}
+}

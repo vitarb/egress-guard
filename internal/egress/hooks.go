@@ -445,12 +445,44 @@ func (e *Engine) inspectUnsentAgyTranscript(transcriptPath, cwd string) (bool, s
 }
 
 var (
-	// Match complete directory names the same way after ~, $HOME or an absolute home path.
-	reAmbiguousConfigAccess = regexp.MustCompile(`(?i)/\.(?:aws|ssh|kube|config/(?:gh|opencode|egress-guard|gcloud|rclone|swarm|solana))(?:/|$)`)
-
 	// Inline interpreter file/archive-open patterns (python -c, node -e, ruby -e, perl -e, php -r).
 	reInlineCodeFileAccess = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path|ZipFile|PdfReader)\s*\(\s*['"]([^'"]+)['"]`)
 )
+
+type inspectDiag struct {
+	blockMeta      EventMeta
+	hasBlockMeta   bool
+	incompleteMeta EventMeta
+	hasIncompMeta  bool
+}
+
+func (d *inspectDiag) recordBlock(cmdBase, targetExt string, targetBytes int64, hasBytes bool) {
+	if d == nil || d.hasBlockMeta {
+		return
+	}
+	d.hasBlockMeta = true
+	d.blockMeta = EventMeta{
+		ReasonCode:  ReasonPolicyBlock,
+		CmdBase:     cmdBase,
+		TargetExt:   targetExt,
+		TargetBytes: targetBytes,
+		HasBytes:    hasBytes,
+	}
+}
+
+func (d *inspectDiag) recordIncomplete(reasonCode, cmdBase, targetExt string, targetBytes int64, hasBytes bool) {
+	if d == nil || d.hasIncompMeta {
+		return
+	}
+	d.hasIncompMeta = true
+	d.incompleteMeta = EventMeta{
+		ReasonCode:  reasonCode,
+		CmdBase:     cmdBase,
+		TargetExt:   targetExt,
+		TargetBytes: targetBytes,
+		HasBytes:    hasBytes,
+	}
+}
 
 func expandUserPath(p string) string {
 	if strings.HasPrefix(p, "~/") {
@@ -481,10 +513,37 @@ func isReadStyleTool(toolName string) bool {
 
 func isContainerReadingCmd(cmdBase string) bool {
 	switch cmdBase {
-	case "pdftotext", "pdfinfo", "unzip", "zipinfo", "zcat", "gzcat", "gunzip", "gzip", "tar", "strings", "cat", "head", "tail", "less", "more", "dd", "base64", "xxd", "od", "hexdump", "awk", "sed", "jq", "python", "python3", "node", "ruby", "perl", "php":
+	case "pdftotext", "pdfinfo", "unzip", "zipinfo", "zcat", "gzcat", "gunzip", "gzip", "tar", "strings", "cat", "head", "tail", "less", "more", "dd", "base64", "xxd", "od", "hexdump", "awk", "sed", "jq":
 		return true
 	}
 	return false
+}
+
+// isPythonArchiveModule returns true when python/python3 runs `-m zipfile` or `-m tarfile`
+// in an extracting/creating mode (skipping metadata-only `-l` listings).
+func isPythonArchiveModule(cmdBase string, args []string) bool {
+	if cmdBase != "python" && cmdBase != "python3" {
+		return false
+	}
+	isMod := false
+	isListOnly := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-m" && i+1 < len(args) {
+			mod := strings.ToLower(strings.TrimSpace(args[i+1]))
+			if mod == "zipfile" || mod == "tarfile" {
+				isMod = true
+				for j := i + 2; j < len(args); j++ {
+					if args[j] == "-l" || args[j] == "--list" {
+						isListOnly = true
+					} else if args[j] == "-e" || args[j] == "--extract" || args[j] == "-c" || args[j] == "--create" {
+						return true
+					}
+				}
+				return !isListOnly
+			}
+		}
+	}
+	return isMod
 }
 
 // parseArchiveCmd classifies archive CLI invocations so list/test-only commands
@@ -673,11 +732,11 @@ func containerDedupKey(canonicalPath string, members []string) string {
 // Go owns all file access: resolves canonical target via EvalSymlinks (preventing workspace->Downloads
 // symlink escapes), verifies regular file and 16 MiB cap on the opened fd, and propagates the single
 // hook-level deadline ctx.
-func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, resolved string, checkMagic bool, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
-	e.inspectContainerOrMediaFileMembers(ctx, cwd, resolved, checkMagic, nil, dedup, blocked, incomplete, incompleteReason)
+func (e *Engine) inspectContainerOrMediaFile(ctx context.Context, cwd, cmdBase, resolved string, checkMagic bool, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
+	e.inspectContainerOrMediaFileMembers(ctx, cwd, cmdBase, resolved, checkMagic, nil, dedup, blocked, incomplete, incompleteReason, diag)
 }
 
-func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, resolved string, checkMagic bool, archiveMembers []string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
+func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, cmdBase, resolved string, checkMagic bool, archiveMembers []string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
 	isContExt := isContainerFileExt(resolved)
 	isImgExt := isImageFileExt(resolved)
 	if !isContExt && !isImgExt && !checkMagic {
@@ -693,6 +752,7 @@ func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, re
 	if canonicalPath != diskPath {
 		if pf := e.ScanPathOnly(cwd, canonicalPath, "", ProfileCloudSession); len(pf) > 0 {
 			*blocked = append(*blocked, pf...)
+			diag.recordBlock(cmdBase, sanitizeTargetExt(canonicalPath), 0, false)
 			return
 		}
 	}
@@ -702,12 +762,14 @@ func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, re
 	applyCached := func(entry containerCacheEntry) {
 		if len(entry.blocked) > 0 {
 			*blocked = append(*blocked, entry.blocked...)
+			diag.recordBlock(cmdBase, entry.targetExt, entry.targetBytes, entry.hasBytes)
 		}
 		if entry.incomplete {
 			*incomplete = true
 			if *incompleteReason == "" {
 				*incompleteReason = entry.incompleteReason
 			}
+			diag.recordIncomplete(entry.reasonCode, cmdBase, entry.targetExt, entry.targetBytes, entry.hasBytes)
 		}
 	}
 	if cached, ok := dedup.getContainer(fullKey); ok {
@@ -742,12 +804,26 @@ func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, re
 		return
 	}
 
+	ext := sanitizeTargetExt(resolved)
+	if ext == "" {
+		ext = sanitizeTargetExt(canonicalPath)
+	}
+	fileSize := info.Size()
+
 	inSensitiveDir := e.isCanonicalInSensitiveMediaDir(canonicalPath)
-	if info.Size() > maxContainerExpandedSize {
+	if fileSize > maxContainerExpandedSize {
 		reason := "Blocked by egress-guard: document/media file exceeds 16 MiB pre-read inspection cap."
 		*incomplete = true
 		*incompleteReason = reason
-		dedup.putContainer(cacheKey, containerCacheEntry{incomplete: true, incompleteReason: reason})
+		diag.recordIncomplete(ReasonContainerSizeCap, cmdBase, ext, fileSize, true)
+		dedup.putContainer(cacheKey, containerCacheEntry{
+			incomplete:       true,
+			incompleteReason: reason,
+			reasonCode:       ReasonContainerSizeCap,
+			targetExt:        ext,
+			targetBytes:      fileSize,
+			hasBytes:         true,
+		})
 		return
 	}
 	data, rerr := io.ReadAll(io.LimitReader(f, maxContainerExpandedSize+1))
@@ -755,13 +831,22 @@ func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, re
 		reason := "Blocked by egress-guard: unreadable or oversized document/media file during pre-read inspection."
 		*incomplete = true
 		*incompleteReason = reason
-		dedup.putContainer(cacheKey, containerCacheEntry{incomplete: true, incompleteReason: reason})
+		diag.recordIncomplete(ReasonContainerReadError, cmdBase, ext, fileSize, true)
+		dedup.putContainer(cacheKey, containerCacheEntry{
+			incomplete:       true,
+			incompleteReason: reason,
+			reasonCode:       ReasonContainerReadError,
+			targetExt:        ext,
+			targetBytes:      fileSize,
+			hasBytes:         true,
+		})
 		return
 	}
 
 	if ctx.Err() != nil {
 		*incomplete = true
 		*incompleteReason = "Incomplete document/media inspection: hook deadline exceeded."
+		diag.recordIncomplete(ReasonHookDeadlineExceeded, cmdBase, ext, fileSize, true)
 		return
 	}
 
@@ -779,18 +864,33 @@ func (e *Engine) inspectContainerOrMediaFileMembers(ctx context.Context, cwd, re
 		reason := "Blocked by egress-guard: document/media inspection failed."
 		*incomplete = true
 		*incompleteReason = reason
+		diag.recordIncomplete(ReasonContainerReadError, cmdBase, ext, fileSize, true)
 		return
 	}
-	var entry containerCacheEntry
+	entry := containerCacheEntry{
+		targetExt:   ext,
+		targetBytes: fileSize,
+		hasBytes:    true,
+	}
 	for _, x := range cres.Findings {
 		if x.Action == ActionBlock && !x.Advisory {
 			entry.blocked = append(entry.blocked, x)
 			*blocked = append(*blocked, x)
+			diag.recordBlock(cmdBase, ext, fileSize, true)
 		}
 	}
 	if cres.Incomplete {
 		entry.incomplete = true
 		*incomplete = true
+		rc := cres.ReasonCode
+		if rc == "" && ctx.Err() != nil {
+			rc = ReasonHookDeadlineExceeded
+		}
+		if rc == "" {
+			rc = ReasonContainerReadError
+		}
+		entry.reasonCode = rc
+		diag.recordIncomplete(rc, cmdBase, ext, fileSize, true)
 		if len(cres.Warnings) > 0 {
 			entry.incompleteReason = "Incomplete document/media inspection: " + cres.Warnings[0]
 		} else {
@@ -977,39 +1077,39 @@ func matchesSensitiveGlob(arg string, extraGlobs []string) (bool, string) {
 }
 
 // A basename probe can match a hypothetical credential (e.g. *app* matches
-// application_default_credentials.json). Only replace that probe with actual
-// paths for a bounded, unambiguous expansion. Partial reads and missing
-// matches keep the original denial.
-func concreteGlobMatches(ctx context.Context, cwd, arg string) []string {
+// application_default_credentials.json). Expand the glob against the concrete
+// directory when bounded and unambiguous; returns (matches, resolvedCleanly) so
+// callers can distinguish an empty benign directory from symlink escapes or errors.
+func concreteGlobMatches(ctx context.Context, cwd, arg string) ([]string, bool) {
 	dir, pattern := filepath.Split(arg)
 	if strings.ContainsAny(dir, "*?[") || strings.ContainsAny(arg, "$\\") ||
 		strings.Contains(dir, "../") || strings.Contains(arg, "**") || pattern == "*" {
-		return nil
+		return nil, false
 	}
 	parent := filepath.Clean(expandUserPath(dir))
 	relative := !filepath.IsAbs(parent)
 	if relative {
 		if !filepath.IsAbs(cwd) || strings.HasPrefix(arg, "~") {
-			return nil
+			return nil, false
 		}
 		// The workspace itself may be an alias. Don't follow additional
 		// symlinks in a relative glob's directory below that workspace.
 		root, err := filepath.EvalSymlinks(cwd)
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		parent = filepath.Join(root, parent)
 	}
 	real, err := filepath.EvalSymlinks(parent)
 	if err != nil || (relative && real != parent) {
-		return nil
+		return nil, false
 	}
 	if relative {
 		parent = filepath.Join(cwd, dir)
 	}
 	info, err := os.Stat(real)
 	if err != nil || !info.IsDir() {
-		return nil
+		return nil, false
 	}
 	// A search can read a matched directory recursively. Share one entry
 	// budget across the parent and every matched subtree.
@@ -1018,18 +1118,18 @@ func concreteGlobMatches(ctx context.Context, cwd, arg string) []string {
 	var matches []string
 	for len(dirs) > 0 {
 		if ctx.Err() != nil {
-			return nil
+			return nil, false
 		}
 		sub := dirs[0]
 		dirs = dirs[1:]
 		f, err := os.Open(filepath.Join(real, sub))
 		if err != nil {
-			return nil
+			return nil, false
 		}
 		entries, err := f.ReadDir(remaining + 1)
 		f.Close()
 		if (err != nil && err != io.EOF) || len(entries) > remaining {
-			return nil
+			return nil, false
 		}
 		remaining -= len(entries)
 		for _, entry := range entries {
@@ -1042,7 +1142,7 @@ func concreteGlobMatches(ctx context.Context, cwd, arg string) []string {
 			if entry.IsDir() {
 				dirs = append(dirs, rel)
 			} else if !entry.Type().IsRegular() {
-				return nil
+				return nil, false
 			}
 			// Apply path policy to both the alias and its target.
 			if real != parent {
@@ -1051,7 +1151,7 @@ func concreteGlobMatches(ctx context.Context, cwd, arg string) []string {
 			matches = append(matches, filepath.Join(parent, rel))
 		}
 	}
-	return matches
+	return matches, true
 }
 
 func isURLString(s string) bool {
@@ -1093,18 +1193,22 @@ func shellMayChangeDir(prog *syntax.File) bool {
 // inspectShellCommand parses a shell command using mvdan.cc/sh/v3/syntax so actual command names,
 // unquoted file arguments, brace expansions, command substitutions, redirects, and inline scripts
 // are checked accurately without false positives on heredoc bodies, commit messages, or URLs.
-func (e *Engine) inspectShellCommand(ctx context.Context, cwd, cmdLine string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
-	e.inspectShellCommandDepth(ctx, cwd, cmdLine, 0, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+func (e *Engine) inspectShellCommand(ctx context.Context, cwd, cmdLine string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
+	e.inspectShellCommandDepth(ctx, cwd, cmdLine, 0, dedup, blocked, incomplete, incompleteReason, diag)
 }
 
-func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine string, depth int, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, ambiguous *bool, ambiguousReason *string) {
+func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine string, depth int, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
 	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
 		return
 	}
 
+	beforeCmdScan := len(*blocked)
 	e.scanStringWithURLDecode(cwd, "shell-command", cmdLine, blocked)
+	if len(*blocked) > beforeCmdScan {
+		diag.recordBlock("", "", 0, false)
+	}
 
-	addShellBlock := func(ruleID, desc, raw string) {
+	addShellBlock := func(cmdBase, ruleID, desc, raw string) {
 		*blocked = append(*blocked, Finding{
 			RuleID:      ruleID,
 			Category:    "secret",
@@ -1116,11 +1220,12 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			Redacted:    "<REDACTED:CMD>",
 			Source:      "hook",
 		})
+		diag.recordBlock(cmdBase, sanitizeTargetExt(raw), 0, false)
 	}
 
-	checkPath := func(path string, checkContainers bool, archiveMembers []string) {
+	checkPath := func(cmdBase, path string, checkContainers bool, archiveMembers []string) {
 		if isGuardStatePath(path) {
-			addShellBlock("shell.guard-tamper", "Agent shell command may not access egress-guard state", path)
+			addShellBlock(cmdBase, "shell.guard-tamper", "Agent shell command may not access egress-guard state", path)
 			return
 		}
 		resolved := resolveHookPath(cwd, path)
@@ -1129,18 +1234,15 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		}
 		if pf := e.ScanPathOnly(cwd, resolved, "", ProfileCloudSession); len(pf) > 0 {
 			*blocked = append(*blocked, pf...)
+			diag.recordBlock(cmdBase, sanitizeTargetExt(resolved), 0, false)
 			return
 		}
 		if checkContainers {
-			e.inspectContainerOrMediaFileMembers(ctx, cwd, resolved, true, archiveMembers, dedup, blocked, incomplete, incompleteReason)
-		}
-		if reAmbiguousConfigAccess.MatchString(resolved) {
-			*ambiguous = true
-			*ambiguousReason = "Access to sensitive config directory requires explicit confirmation."
+			e.inspectContainerOrMediaFileMembers(ctx, cwd, cmdBase, resolved, true, archiveMembers, dedup, blocked, incomplete, incompleteReason, diag)
 		}
 	}
 
-	checkFileArg := func(rawArg string, checkContainers, expandGlob bool, archiveMembers []string) {
+	checkFileArg := func(cmdBase, rawArg string, checkContainers, expandGlob bool, archiveMembers []string) {
 		rawArg = strings.TrimSpace(rawArg)
 		if rawArg == "" || isURLString(rawArg) {
 			return
@@ -1154,23 +1256,25 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		for _, expanded := range expandSimpleBraces(rawArg) {
 			sensitive, desc := matchesSensitiveGlob(expanded, e.Cfg.Policy.ExtraSensitiveFileGlobs)
 			if !sensitive {
-				checkPath(expanded, checkContainers, archiveMembers)
+				checkPath(cmdBase, expanded, checkContainers, archiveMembers)
 				continue
 			}
 			var paths []string
+			resolvedCleanly := false
 			if expandGlob && expanded == rawArg {
-				paths = concreteGlobMatches(ctx, cwd, expanded)
+				paths, resolvedCleanly = concreteGlobMatches(ctx, cwd, expanded)
 			}
-			if len(paths) == 0 {
-				addShellBlock("shell.sensitive-glob", desc, expanded)
+			basePat := strings.ToLower(filepath.Base(expanded))
+			if !resolvedCleanly || (len(paths) == 0 && strings.HasPrefix(basePat, ".")) {
+				addShellBlock(cmdBase, "shell.sensitive-glob", desc, expanded)
 				return
 			}
 			for _, path := range paths {
 				if ctx.Err() != nil {
-					addShellBlock("shell.sensitive-glob", desc, expanded)
+					addShellBlock(cmdBase, "shell.sensitive-glob", desc, expanded)
 					return
 				}
-				checkPath(path, checkContainers, archiveMembers)
+				checkPath(cmdBase, path, checkContainers, archiveMembers)
 				if len(*blocked) > 0 {
 					return
 				}
@@ -1183,7 +1287,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 	if err != nil {
 		low := strings.ToLower(cmdLine)
 		if strings.Contains(low, "/proc/self/environ") || strings.Contains(low, "/proc/thread-self/environ") {
-			addShellBlock("file.proc-environ", "Shell command accesses /proc/*/environ", "/proc/self/environ")
+			addShellBlock("", "file.proc-environ", "Shell command accesses /proc/*/environ", "/proc/self/environ")
 		}
 		return
 	}
@@ -1195,43 +1299,10 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			if n.Word != nil {
 				// Only inspect container contents on input redirects (< / <>), never output redirects (> / >>).
 				isInputRedir := n.Op == syntax.RdrIn || n.Op == syntax.RdrInOut
-				checkFileArg(evalShellWord(n.Word), isInputRedir, false, nil)
+				checkFileArg("", evalShellWord(n.Word), isInputRedir, false, nil)
 			}
 			if n.Hdoc != nil {
 				return false
-			}
-
-		case *syntax.DeclClause:
-			variant := ""
-			if n.Variant != nil {
-				variant = strings.ToLower(n.Variant.Value)
-			}
-			switch variant {
-			case "export":
-				if len(n.Args) == 0 {
-					addShellBlock("shell.env-dump", "Shell command dumps exported environment variables (export)", "export")
-					return true
-				}
-				for _, a := range n.Args {
-					if a.Value != nil && evalShellWord(a.Value) == "-p" {
-						addShellBlock("shell.env-dump", "Shell command dumps exported environment variables (export -p)", "export -p")
-						return true
-					}
-				}
-			case "declare", "typeset":
-				if len(n.Args) == 0 {
-					addShellBlock("shell.env-dump", "Shell command dumps shell variables (declare)", variant)
-					return true
-				}
-				for _, a := range n.Args {
-					if a.Value != nil {
-						v := evalShellWord(a.Value)
-						if v == "-p" || v == "-x" || v == "-xp" || v == "-px" {
-							addShellBlock("shell.env-dump", "Shell command dumps shell/environment variables ("+variant+" "+v+")", variant)
-							return true
-						}
-					}
-				}
 			}
 
 		case *syntax.BinaryCmd:
@@ -1259,7 +1330,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 								for _, a := range ce.Args[startIdx:] {
 									wStr := evalShellWord(a)
 									if !strings.HasPrefix(wStr, "-") {
-										checkFileArg(wStr, true, false, nil)
+										checkFileArg(c0, wStr, true, false, nil)
 									}
 								}
 							}
@@ -1273,79 +1344,38 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			if len(n.Args) == 0 {
 				return true
 			}
-			cmdBase, args := unwrapShellPrefixes(n.Args, false)
+			cmdBase, args := unwrapShellPrefixes(n.Args, true)
 			if cmdBase == "" {
 				return true
 			}
 			// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
 			if cmdBase == "eval" && len(args) > 0 {
-				e.inspectShellCommandDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+				e.inspectShellCommandDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, diag)
 				return true
 			}
 			if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
 				for i := 0; i < len(args); i++ {
 					if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
-						e.inspectShellCommandDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
+						e.inspectShellCommandDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, diag)
 					}
 				}
 			}
 
-			if cmdBase == "env" {
-				subIdx := 0
-				for subIdx < len(args) {
-					a := args[subIdx]
-					if strings.HasPrefix(a, "-") || strings.Contains(a, "=") {
-						subIdx++
-						continue
-					}
-					break
-				}
-				if subIdx >= len(args) {
-					addShellBlock("shell.env-dump", "Shell command dumps process environment variables (env)", "env")
-					return true
-				}
-				cmdBase = strings.ToLower(filepath.Base(args[subIdx]))
-				args = args[subIdx+1:]
-			}
-
-			switch cmdBase {
-			case "egress-guard":
-				if isGuardTamperSubcmd(cmdBase, args) {
-					addShellBlock("shell.guard-tamper", "Agent shell command may not modify egress-guard allowlist or session locks ("+args[0]+")", "egress-guard:"+args[0])
-					return true
-				}
-			case "printenv":
-				addShellBlock("shell.env-dump", "Shell command reads environment variables (printenv)", "printenv")
+			if cmdBase == "egress-guard" && isGuardTamperSubcmd(cmdBase, args) {
+				addShellBlock(cmdBase, "shell.guard-tamper", "Agent shell command may not modify egress-guard allowlist or session locks ("+args[0]+")", "egress-guard:"+args[0])
 				return true
-			case "export":
-				if len(args) == 0 || (len(args) == 1 && args[0] == "-p") {
-					addShellBlock("shell.env-dump", "Shell command dumps exported environment variables (export)", "export")
-					return true
-				}
-			case "declare", "typeset":
-				for _, a := range args {
-					if a == "-p" || a == "-x" || a == "-xp" || a == "-px" {
-						addShellBlock("shell.env-dump", "Shell command dumps shell/environment variables (declare)", "declare")
-						return true
-					}
-				}
-			case "set":
-				if len(args) == 0 {
-					addShellBlock("shell.env-dump", "Shell command dumps shell environment (set)", "set")
-					return true
-				}
 			}
 
 			if cmdBase == "python" || cmdBase == "python3" || cmdBase == "node" || cmdBase == "ruby" || cmdBase == "perl" || cmdBase == "php" {
 				for i := 0; i < len(args); i++ {
 					if (args[i] == "-c" || args[i] == "-e" || args[i] == "-r") && i+1 < len(args) {
 						code := args[i+1]
-						if strings.Contains(strings.ToLower(code), "/proc/self/environ") || strings.Contains(code, "os.environ") || strings.Contains(code, "process.env") {
-							addShellBlock("shell.inline-env-read", "Inline script reads process environment variables", cmdBase+":env")
+						if strings.Contains(strings.ToLower(code), "/proc/self/environ") || strings.Contains(strings.ToLower(code), "/proc/thread-self/environ") {
+							addShellBlock(cmdBase, "file.proc-environ", "Inline script accesses /proc/*/environ", "/proc/self/environ")
 						}
 						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
 							if len(m) >= 2 {
-								checkFileArg(m[1], true, false, nil)
+								checkFileArg(cmdBase, m[1], true, false, nil)
 							}
 						}
 					}
@@ -1355,7 +1385,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			// Inspect explicit curl/wget file-upload flags (-F file=@path, -T path, --data-binary @path, --post-file).
 			if cmdBase == "curl" || cmdBase == "wget" {
 				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-					e.inspectUploadFile(ctx, cwd, p, dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 				return true
 			}
@@ -1363,7 +1393,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			// Inspect local source files passed to scp/rsync uploads (plain text, docs, archives, or media).
 			if cmdBase == "scp" || cmdBase == "rsync" {
 				for _, src := range extractTransferSourcePaths(args) {
-					e.inspectUploadFile(ctx, cwd, src, dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, cmdBase, src, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 				return true
 			}
@@ -1376,6 +1406,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 				return strings.HasPrefix(s, "-exec") || strings.HasPrefix(s, "-ok") || s == "-delete"
 			})
 			archiveSkipContent, archiveIdx, archiveMembers := parseArchiveCmd(cmdBase, args)
+			cmdReadsContainers := (isContainerReadingCmd(cmdBase) && !archiveSkipContent) || isPythonArchiveModule(cmdBase, args)
 			prevFlag := ""
 			for i, a := range args {
 				if strings.HasPrefix(a, "-") && !strings.Contains(a, "=") {
@@ -1399,7 +1430,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 				}
 				prevFlag = ""
 				knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(a) || strings.HasPrefix(a, "~/")
-				checkContainers := isContainerReadingCmd(cmdBase) && !archiveSkipContent
+				checkContainers := cmdReadsContainers
 				var memberFilter []string
 				if checkContainers && archiveIdx >= 0 {
 					if i == archiveIdx {
@@ -1409,7 +1440,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 						checkContainers = false
 					}
 				}
-				checkFileArg(a, checkContainers, knownDir && word.Lit() == a, memberFilter)
+				checkFileArg(cmdBase, a, checkContainers, knownDir && word.Lit() == a, memberFilter)
 			}
 		}
 		return true
@@ -1418,27 +1449,38 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 
 // inspectToolInvocation checks a tool call's arguments (paths, shell commands, written content,
 // and pre-read document/archive/media contents) under a single shared hook-level deadline.
-// Returns (decision: "allow"|"deny"|"incomplete"|"force_ask", reason, findings).
+// Returns (decision: "allow"|"deny"|"incomplete", reason, findings).
 func (e *Engine) inspectToolInvocation(cwd, toolName string, args map[string]any) (string, string, []Finding) {
 	return e.inspectToolInvocationOpts(cwd, toolName, args, isOutboundNetworkToolName(toolName))
 }
 
 func (e *Engine) inspectToolInvocationOpts(cwd, toolName string, args map[string]any, strictPAN bool) (string, string, []Finding) {
+	dec, reason, findings, _ := e.inspectToolInvocationDetailed(cwd, toolName, args, strictPAN)
+	return dec, reason, findings
+}
+
+func (e *Engine) inspectToolInvocationDetailed(cwd, toolName string, args map[string]any, strictPAN bool) (string, string, []Finding, EventMeta) {
 	ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
 	defer cancel()
-	return e.inspectToolInvocationWithContextOpts(ctx, cwd, toolName, args, newMediaDedupCache(), strictPAN)
+	return e.inspectToolInvocationWithContextDetailed(ctx, cwd, toolName, args, newMediaDedupCache(), strictPAN)
 }
 
 func (e *Engine) inspectToolInvocationWithContext(ctx context.Context, cwd, toolName string, args map[string]any, dedup *mediaDedupCache) (string, string, []Finding) {
-	return e.inspectToolInvocationWithContextOpts(ctx, cwd, toolName, args, dedup, isOutboundNetworkToolName(toolName))
+	dec, reason, findings, _ := e.inspectToolInvocationWithContextDetailed(ctx, cwd, toolName, args, dedup, isOutboundNetworkToolName(toolName))
+	return dec, reason, findings
 }
 
 func (e *Engine) inspectToolInvocationWithContextOpts(ctx context.Context, cwd, toolName string, args map[string]any, dedup *mediaDedupCache, strictPAN bool) (string, string, []Finding) {
+	dec, reason, findings, _ := e.inspectToolInvocationWithContextDetailed(ctx, cwd, toolName, args, dedup, strictPAN)
+	return dec, reason, findings
+}
+
+func (e *Engine) inspectToolInvocationWithContextDetailed(ctx context.Context, cwd, toolName string, args map[string]any, dedup *mediaDedupCache, strictPAN bool) (string, string, []Finding, EventMeta) {
+	start := time.Now()
 	var blocked []Finding
 	incomplete := false
 	incompleteReason := ""
-	ambiguous := false
-	ambiguousReason := ""
+	var diag inspectDiag
 	readTool := isReadStyleTool(toolName)
 	editTool := isEditStyleTool(toolName)
 
@@ -1450,7 +1492,11 @@ func (e *Engine) inspectToolInvocationWithContextOpts(ctx context.Context, cwd, 
 
 	checkPath := func(rawPath string) {
 		if isURLString(rawPath) {
+			before := len(blocked)
 			e.scanStringWithURLDecodeOpts(cwd, "tool-arg:url", rawPath, strictPAN, &blocked)
+			if len(blocked) > before {
+				diag.recordBlock("", "", 0, false)
+			}
 			return
 		}
 		resolved := resolveHookPath(cwd, rawPath)
@@ -1459,14 +1505,11 @@ func (e *Engine) inspectToolInvocationWithContextOpts(ctx context.Context, cwd, 
 		}
 		if pf := e.ScanPathOnly(cwd, resolved, "", ProfileCloudSession); len(pf) > 0 {
 			blocked = append(blocked, pf...)
+			diag.recordBlock("", sanitizeTargetExt(resolved), 0, false)
 			return
 		}
 		if readTool {
-			e.inspectContainerOrMediaFile(ctx, cwd, resolved, false, dedup, &blocked, &incomplete, &incompleteReason)
-		}
-		if reAmbiguousConfigAccess.MatchString(resolved) {
-			ambiguous = true
-			ambiguousReason = "Access to sensitive config directory requires explicit confirmation."
+			e.inspectContainerOrMediaFile(ctx, cwd, "", resolved, false, dedup, &blocked, &incomplete, &incompleteReason, &diag)
 		}
 	}
 
@@ -1499,37 +1542,59 @@ func (e *Engine) inspectToolInvocationWithContextOpts(ctx context.Context, cwd, 
 			if pathKeys[lk] {
 				checkPath(v)
 			} else if cmdKeys[lk] {
-				e.inspectShellCommand(ctx, cwd, v, dedup, &blocked, &incomplete, &incompleteReason, &ambiguous, &ambiguousReason)
+				e.inspectShellCommand(ctx, cwd, v, dedup, &blocked, &incomplete, &incompleteReason, &diag)
 			} else if contentKeys[lk] {
+				before := len(blocked)
 				e.scanStringWithURLDecodeOpts(cwd, "tool-arg:"+key, v, strictPAN, &blocked)
+				if len(blocked) > before {
+					diag.recordBlock("", "", 0, false)
+				}
 			} else if len(v) >= 4 {
+				before := len(blocked)
 				e.scanStringWithURLDecodeOpts(cwd, "tool-arg:"+key, v, strictPAN, &blocked)
+				if len(blocked) > before {
+					diag.recordBlock("", "", 0, false)
+				}
 			}
 		case []any:
 			for _, item := range v {
 				walkArgs(key, item)
 			}
 		case map[string]any:
-			for subK, subV := range v {
-				walkArgs(subK, subV)
+			keys := make([]string, 0, len(v))
+			for subK := range v {
+				keys = append(keys, subK)
+			}
+			slices.Sort(keys)
+			for _, subK := range keys {
+				walkArgs(subK, v[subK])
 			}
 		}
 	}
 
-	for k, v := range args {
-		walkArgs(k, v)
+	topKeys := make([]string, 0, len(args))
+	for k := range args {
+		topKeys = append(topKeys, k)
+	}
+	slices.Sort(topKeys)
+	for _, k := range topKeys {
+		walkArgs(k, args[k])
 	}
 
+	elapsed := time.Since(start).Milliseconds()
 	if len(blocked) > 0 {
-		return "deny", summarizeFindings(blocked), blocked
+		m := diag.blockMeta
+		m.ElapsedMS = elapsed
+		m.HasElapsed = true
+		return "deny", summarizeFindings(blocked), blocked, m
 	}
 	if incomplete {
-		return "incomplete", incompleteReason, nil
+		m := diag.incompleteMeta
+		m.ElapsedMS = elapsed
+		m.HasElapsed = true
+		return "incomplete", incompleteReason, nil, m
 	}
-	if ambiguous {
-		return "force_ask", ambiguousReason, nil
-	}
-	return "allow", "", nil
+	return "allow", "", nil, EventMeta{ElapsedMS: elapsed, HasElapsed: true}
 }
 
 // HandleAgyHook processes Antigravity hook stdin JSON and returns strict protojson-compatible output.
@@ -1598,6 +1663,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		// current prompt directly instead of blaming "unsent conversation history" (Antigravity writes
 		// the current USER_INPUT step to transcript.jsonl before firing PreInvocation).
 		if payload.InvocationNum == 0 && strings.TrimSpace(payload.LastUserInput) != "" {
+			start := time.Now()
 			if findings, err := e.ScanBytes([]byte(payload.LastUserInput), payload.CWD, "user-prompt", "", ScanOptions{
 				Profile:     ProfileCloudSession,
 				RepoRoot:    payload.CWD,
@@ -1612,6 +1678,12 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 				if len(blocked) > 0 {
 					ruleList := summarizeRuleList(blocked)
 					e.quarantineSessionDetailed("agy", payload.ConversationID, "prompt_block", "", ruleList, payload.CWD)
+					e.RecordAuditEvent("Antigravity", "PreInvocation", "block", payload.CWD, "", blocked, ReasonPolicyBlock, EventMeta{
+						SessionID:  payload.ConversationID,
+						ReasonCode: ReasonPolicyBlock,
+						ElapsedMS:  time.Since(start).Milliseconds(),
+						HasElapsed: true,
+					})
 					return terminateAgy(fmt.Sprintf(
 						"Blocked by egress-guard: %s — conversation quarantined so this blocked prompt cannot flush to the cloud on a later message. Start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
 						ruleList,
@@ -1624,6 +1696,10 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		if tainted, reason := e.inspectUnsentAgyTranscript(payload.TranscriptPath, payload.CWD); tainted {
 			cleanReason := cleanQuarantineRules(reason)
 			e.quarantineSessionDetailed("agy", payload.ConversationID, "transcript_history", "", cleanReason, payload.CWD)
+			e.RecordAuditEvent("Antigravity", "PreInvocation", "quarantine", payload.CWD, "", nil, ReasonSessionQuarantined, EventMeta{
+				SessionID:  payload.ConversationID,
+				ReasonCode: ReasonSessionQuarantined,
+			})
 			return terminateAgy(fmt.Sprintf(
 				"Blocked by egress-guard: unsent conversation history contains blocked material (%s) that would flush to the cloud model. Conversation is now quarantined — start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
 				cleanReason,
@@ -1687,6 +1763,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		if strings.TrimSpace(payload.Prompt) == "" {
 			return []byte("{}"), nil
 		}
+		start := time.Now()
 		findings, err := e.ScanBytes([]byte(payload.Prompt), payload.CWD, "user-prompt", "", ScanOptions{
 			Profile:     ProfileCloudSession,
 			RepoRoot:    payload.CWD,
@@ -1704,6 +1781,12 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		if len(blocked) == 0 {
 			return []byte("{}"), nil
 		}
+		e.RecordAuditEvent("Claude Code", "UserPromptSubmit", "block", payload.CWD, "", blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.SessionID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"decision": "block",
 			"reason":   summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data).",
@@ -1712,7 +1795,10 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 	case "PreToolUse":
 		if rec, ok := e.isSessionQuarantined("claude", payload.SessionID); ok {
 			e.backfillQuarantineNav("claude", payload.SessionID, payload.CWD)
-			e.RecordAndNotify("Claude Code", "PreToolUse", "quarantine", payload.CWD, payload.ToolName, nil, "session.quarantined")
+			e.RecordAndNotifyDetailed("Claude Code", "PreToolUse", "quarantine", payload.CWD, payload.ToolName, nil, ReasonSessionQuarantined, EventMeta{
+				SessionID:  payload.SessionID,
+				ReasonCode: ReasonSessionQuarantined,
+			})
 			return json.Marshal(map[string]any{
 				"hookSpecificOutput": map[string]any{
 					"hookEventName":            "PreToolUse",
@@ -1746,6 +1832,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		if strings.TrimSpace(respText) == "" {
 			return []byte("{}"), nil
 		}
+		start := time.Now()
 		findings, err := e.ScanBytes([]byte(respText), payload.CWD, "tool-response:"+payload.ToolName, "", ScanOptions{
 			Profile:     ProfileCloudSession,
 			RepoRoot:    payload.CWD,
@@ -1766,7 +1853,12 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		ruleList := summarizeRuleList(blocked)
 		summary := summarizeFindings(blocked)
 		e.quarantineSessionDetailed("claude", payload.SessionID, "tool_output", payload.ToolName, ruleList, payload.CWD)
-		e.RecordAndNotify("Claude Code", "PostToolUse", "quarantine", payload.CWD, payload.ToolName, blocked, "policy.block")
+		e.RecordAndNotifyDetailed("Claude Code", "PostToolUse", "quarantine", payload.CWD, payload.ToolName, blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.SessionID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"continue":   false,
 			"stopReason": summary + " — turn halted and session quarantined so sensitive tool output cannot flush on a later message. Start a fresh session (/clear or new claude session) to continue safely.",
@@ -1802,6 +1894,7 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 		if strings.TrimSpace(payload.Prompt) == "" {
 			return []byte("{}"), nil
 		}
+		start := time.Now()
 		findings, err := e.ScanBytes([]byte(payload.Prompt), payload.CWD, "user-prompt", "", ScanOptions{
 			Profile:     ProfileCloudSession,
 			RepoRoot:    payload.CWD,
@@ -1819,6 +1912,12 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 		if len(blocked) == 0 {
 			return []byte("{}"), nil
 		}
+		e.RecordAuditEvent("Codex", "UserPromptSubmit", "block", payload.CWD, "", blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.SessionID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"decision": "block",
 			"reason":   summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data).",
@@ -1850,6 +1949,7 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 		if strings.TrimSpace(respText) == "" {
 			return []byte("{}"), nil
 		}
+		start := time.Now()
 		findings, err := e.ScanBytes([]byte(respText), payload.CWD, "tool-response:"+payload.ToolName, "", ScanOptions{
 			Profile:     ProfileCloudSession,
 			RepoRoot:    payload.CWD,
@@ -1868,7 +1968,12 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 			return []byte("{}"), nil
 		}
 		reason := summarizeFindings(blocked) + " — tool output redacted before reaching cloud model."
-		e.RecordAndNotify("Codex", "PostToolUse", "block", payload.CWD, payload.ToolName, blocked, "policy.block")
+		e.RecordAndNotifyDetailed("Codex", "PostToolUse", "block", payload.CWD, payload.ToolName, blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.SessionID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"decision": "block",
 			"reason":   reason,
@@ -1981,17 +2086,21 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 		if rec, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
 			e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 			reason := formatGroundedBlockReason(rec)
-			e.RecordAndNotify(harness, "tool_egress", "grounded", req.CWD, req.ToolName, nil, "session.egress-grounded")
+			e.RecordAndNotifyDetailed(harness, "tool_egress", "grounded", req.CWD, req.ToolName, nil, ReasonSessionGrounded, EventMeta{
+				SessionID:  req.SessionID,
+				ReasonCode: ReasonSessionGrounded,
+			})
 			return PiHookResponse{Decision: "block", Reason: reason, Grounded: true}
 		}
-		decision, reason, findings := e.inspectToolInvocationOpts(req.CWD, req.ToolName, req.Args, true)
+		decision, reason, findings, meta := e.inspectToolInvocationDetailed(req.CWD, req.ToolName, req.Args, true)
+		meta.SessionID = req.SessionID
 		if decision == "deny" || decision == "incomplete" {
-			fb := "policy.block"
+			fb := ReasonPolicyBlock
 			if decision == "incomplete" {
 				fb = "media.incomplete"
 			}
 			grounded := false
-			if e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
+			if decision == "deny" && e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
 				ruleSummary := summarizeRuleList(findings)
 				if len(findings) == 0 {
 					ruleSummary = fb
@@ -2000,7 +2109,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				grounded = true
 				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unlock %s`).", strings.TrimSpace(req.SessionID))
 			}
-			e.RecordAndNotify(harness, "tool_egress", "block", req.CWD, req.ToolName, findings, fb)
+			e.RecordAndNotifyDetailed(harness, "tool_egress", "block", req.CWD, req.ToolName, findings, fb, meta)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings, Grounded: grounded}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -2011,22 +2120,26 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 			if rec, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
 				e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 				reason := formatGroundedBlockReason(rec)
-				e.RecordAndNotify(harness, req.Kind, "grounded", req.CWD, req.ToolName, nil, "session.egress-grounded")
+				e.RecordAndNotifyDetailed(harness, req.Kind, "grounded", req.CWD, req.ToolName, nil, ReasonSessionGrounded, EventMeta{
+					SessionID:  req.SessionID,
+					ReasonCode: ReasonSessionGrounded,
+				})
 				return PiHookResponse{Decision: "block", Reason: reason, Grounded: true}
 			}
 		}
-		decision, reason, findings := e.inspectToolInvocationOpts(req.CWD, req.ToolName, req.Args, outbound)
+		decision, reason, findings, meta := e.inspectToolInvocationDetailed(req.CWD, req.ToolName, req.Args, outbound)
+		meta.SessionID = req.SessionID
 		if decision == "deny" || decision == "incomplete" {
-			fb := "policy.block"
+			fb := ReasonPolicyBlock
 			if decision == "incomplete" {
 				fb = "media.incomplete"
 			}
 			grounded := false
-			if outbound && e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
+			if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
 				e.GroundSessionEgressDetailed(harness, req.SessionID, "tripwire", req.ToolName, summarizeRuleList(findings), req.CWD)
 				grounded = true
 			}
-			e.RecordAndNotify(harness, req.Kind, "block", req.CWD, req.ToolName, findings, fb)
+			e.RecordAndNotifyDetailed(harness, req.Kind, "block", req.CWD, req.ToolName, findings, fb, meta)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings, Grounded: grounded}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -2044,18 +2157,22 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 			if rec, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
 				e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 				reason := formatGroundedBlockReason(rec)
-				e.RecordAndNotify(harness, "shell_egress", "grounded", req.CWD, "shell", nil, "session.egress-grounded")
+				e.RecordAndNotifyDetailed(harness, "shell_egress", "grounded", req.CWD, "shell", nil, ReasonSessionGrounded, EventMeta{
+					SessionID:  req.SessionID,
+					ReasonCode: ReasonSessionGrounded,
+				})
 				return PiHookResponse{Decision: "block", Reason: reason, Grounded: true}
 			}
 		}
-		decision, reason, findings := e.inspectShellNetworkEgress(req.CWD, cmd)
+		decision, reason, findings, meta := e.inspectShellNetworkEgressDetailed(req.CWD, cmd)
+		meta.SessionID = req.SessionID
 		if decision == "deny" || decision == "incomplete" {
-			fb := "policy.block"
+			fb := ReasonPolicyBlock
 			if decision == "incomplete" {
 				fb = "media.incomplete"
 			}
 			grounded := false
-			if shellCommandHasOutboundNetwork(cmd) && e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
+			if decision == "deny" && shellCommandHasOutboundNetwork(cmd) && e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
 				ruleSummary := summarizeRuleList(findings)
 				if len(findings) == 0 {
 					ruleSummary = fb
@@ -2064,7 +2181,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				grounded = true
 				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unlock %s`).", strings.TrimSpace(req.SessionID))
 			}
-			e.RecordAndNotify(harness, "shell_egress", "block", req.CWD, "shell", findings, fb)
+			e.RecordAndNotifyDetailed(harness, "shell_egress", "block", req.CWD, "shell", findings, fb, meta)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings, Grounded: grounded}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -2076,13 +2193,14 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				cmd = c
 			}
 		}
-		decision, reason, findings := e.inspectToolInvocation(req.CWD, "bash", map[string]any{"command": cmd})
+		decision, reason, findings, meta := e.inspectToolInvocationDetailed(req.CWD, "bash", map[string]any{"command": cmd}, false)
+		meta.SessionID = req.SessionID
 		if decision == "deny" || decision == "incomplete" {
-			fb := "policy.block"
+			fb := ReasonPolicyBlock
 			if decision == "incomplete" {
 				fb = "media.incomplete"
 			}
-			e.RecordAndNotify(harness, req.Kind, "block", req.CWD, "bash", findings, fb)
+			e.RecordAndNotifyDetailed(harness, req.Kind, "block", req.CWD, "bash", findings, fb, meta)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -2090,14 +2208,21 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 	case "input", "prompt", "context", "tool_result", "tool_after", "request", "http_request":
 		// Prompts with attached files (e.g., OpenCode prompt.files) also inspect file paths & containers/media.
 		if (req.Kind == "prompt" || req.Kind == "input") && len(req.Args) > 0 {
-			decision, reason, findings := e.inspectToolInvocation(req.CWD, "read_file", req.Args)
+			decision, reason, findings, meta := e.inspectToolInvocationDetailed(req.CWD, "read_file", req.Args, false)
+			meta.SessionID = req.SessionID
 			if decision == "deny" || decision == "incomplete" {
+				fb := ReasonPolicyBlock
+				if decision == "incomplete" {
+					fb = "media.incomplete"
+				}
+				e.RecordAuditEvent(harness, req.Kind, "block", req.CWD, "read_file", findings, fb, meta)
 				return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 			}
 		}
 		if strings.TrimSpace(req.Text) == "" {
 			return PiHookResponse{Decision: "allow"}
 		}
+		start := time.Now()
 		findings, err := e.ScanBytes([]byte(req.Text), req.CWD, harnessTag+":"+req.Kind, "", ScanOptions{
 			Profile:     ProfileCloudSession,
 			RepoRoot:    req.CWD,
@@ -2121,9 +2246,15 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 		}
 		if len(blocked) > 0 {
 			reason := summarizeFindings(blocked)
+			evMeta := EventMeta{
+				SessionID:  req.SessionID,
+				ReasonCode: ReasonPolicyBlock,
+				ElapsedMS:  time.Since(start).Milliseconds(),
+				HasElapsed: true,
+			}
 			switch req.Kind {
 			case "tool_result", "tool_after", "context", "request":
-				e.RecordAndNotify(harness, req.Kind, "sanitize", req.CWD, req.ToolName, blocked, "policy.block")
+				e.RecordAndNotifyDetailed(harness, req.Kind, "sanitize", req.CWD, req.ToolName, blocked, ReasonPolicyBlock, evMeta)
 				return PiHookResponse{
 					Decision:      "sanitize",
 					Reason:        reason,
@@ -2131,7 +2262,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 					Findings:      blocked,
 				}
 			case "http_request":
-				e.RecordAndNotify(harness, req.Kind, "block", req.CWD, req.ToolName, blocked, "policy.block")
+				e.RecordAndNotifyDetailed(harness, req.Kind, "block", req.CWD, req.ToolName, blocked, ReasonPolicyBlock, evMeta)
 				return PiHookResponse{
 					Decision:      "block",
 					Reason:        reason,
@@ -2139,6 +2270,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 					Findings:      blocked,
 				}
 			default:
+				e.RecordAuditEvent(harness, req.Kind, "block", req.CWD, req.ToolName, blocked, ReasonPolicyBlock, evMeta)
 				return PiHookResponse{Decision: "block", Reason: reason, Findings: blocked}
 			}
 		}

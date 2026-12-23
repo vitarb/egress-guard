@@ -590,6 +590,7 @@ export default Plugin.define({
         if (!errText.trim()) return;
         const resp = await queryGuard({
           harness: "opencode",
+          session_id: sid || undefined,
           kind: "tool_after",
           cwd: workdir,
           tool_name: String(event?.tool || ""),
@@ -616,9 +617,14 @@ export default Plugin.define({
       if (isDisabled()) return;
       const cmd = typeof event?.command === "string" ? event.command : "";
       if (!cmd.trim()) return;
+      const sid =
+        (typeof event?.sessionID === "string" && event.sessionID) ||
+        (typeof event?.sessionId === "string" && event.sessionId) ||
+        "";
       const cloudActive = isForceCloud() || activeCloudSessions.size > 0 || !cfg.defaultIsLocal;
       const resp = await queryGuard({
         harness: "opencode",
+        session_id: sid || undefined,
         kind: cloudActive ? "shell_before" : "shell_egress",
         cwd: typeof event?.cwd === "string" && event.cwd ? event.cwd : workdir,
         text: cmd,
@@ -650,8 +656,13 @@ export default Plugin.define({
       }
       if (!bodyText.trim()) return;
 
+      const sid =
+        (typeof event?.sessionID === "string" && event.sessionID) ||
+        (typeof event?.sessionId === "string" && event.sessionId) ||
+        "";
       const resp = await queryGuard({
         harness: "opencode",
+        session_id: sid || undefined,
         kind: "http_request",
         cwd: workdir,
         text: bodyText,

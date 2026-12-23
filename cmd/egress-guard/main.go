@@ -31,7 +31,8 @@ Usage:
   egress-guard unlock [--list | --json | --all | [--harness NAME] [--mode quarantined|grounded] <session-id>]
   egress-guard pause [--for DURATION] [--status] [--json]
   egress-guard resume
-  egress-guard events [-n N] [--json] [--clear]
+  egress-guard events [-n N] [--json] [--verbose] [--clear]
+  egress-guard investigate [--latest | --event-id ID | --session-id ID [--source-harness NAME]] [--harness NAME] [--model MODEL] [--print-argv | --print-prompt | --probe] [--json]
   egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
   egress-guard version
@@ -671,11 +672,12 @@ func cmdEvents(args []string) int {
 	fs := flag.NewFlagSet("events", flag.ContinueOnError)
 	limit := fs.Int("n", 20, "Maximum number of recent block events to show")
 	asJSON := fs.Bool("json", false, "Emit JSON array")
+	verbose := fs.Bool("verbose", false, "Show plain-English explanation and investigate hint for each event")
 	clearAll := fs.Bool("clear", false, "Clear local sanitized events log and cooldown state")
 	if err := fs.Parse(args); err != nil {
 		return egress.ExitIncomplete
 	}
-	cfg, err := egress.LoadConfig()
+	cfg, err := egress.LoadPolicyOnly()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
 		return egress.ExitIncomplete
@@ -709,15 +711,145 @@ func cmdEvents(args []string) int {
 	}
 	for _, ev := range events {
 		urg := ""
-		if ev.Urgency == "critical" {
+		if ev.AuditOnly {
+			urg = " [audit]"
+		} else if ev.Urgency == "critical" {
 			urg = fmt.Sprintf(" [CRITICAL %dx/5m]", ev.RepeatCount)
 		}
 		tool := ""
 		if ev.Tool != "" {
 			tool = "/" + ev.Tool
 		}
-		fmt.Printf("%s  %-11s  %-18s  %-18s  %s%s\n",
-			ev.Timestamp, ev.Harness, ev.Event+tool, ev.Workspace, strings.Join(ev.Rules, ","), urg)
+		idTag := "-"
+		if len(ev.ID) >= 8 {
+			idTag = ev.ID[:8]
+		} else if ev.ID != "" {
+			idTag = ev.ID
+		}
+		extra := ""
+		if ev.ReasonCode != "" && ev.ReasonCode != egress.ReasonPolicyBlock {
+			extra += " cause=" + ev.ReasonCode
+		}
+		if ev.ElapsedMS != nil {
+			extra += fmt.Sprintf(" %dms", *ev.ElapsedMS)
+		}
+		fmt.Printf("%s  %-8s  %-11s  %-18s  %-16s  %s%s%s\n",
+			ev.Timestamp, idTag, ev.Harness, ev.Event+tool, ev.Workspace, strings.Join(ev.Rules, ","), extra, urg)
+		if *verbose {
+			fmt.Printf("    %s\n", egress.ExplainEvent(ev))
+			if ev.ID != "" {
+				fmt.Printf("    investigate: egress-guard investigate --event-id %s\n", idTag)
+			}
+		}
+	}
+	return 0
+}
+
+func isTerminalFile(f *os.File) bool {
+	if f == nil {
+		return false
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return st.Mode()&os.ModeCharDevice != 0
+}
+
+func cmdInvestigate(args []string) int {
+	fs := flag.NewFlagSet("investigate", flag.ContinueOnError)
+	latest := fs.Bool("latest", false, "Investigate the most recent recorded incident")
+	eventID := fs.String("event-id", "", "Investigate a specific event ID (exact or unique prefix)")
+	sessionID := fs.String("session-id", "", "Investigate a locked session or session's latest event")
+	sourceHarness := fs.String("source-harness", "", "Disambiguate originating harness when using --session-id")
+	harness := fs.String("harness", "", "Override investigator CLI harness (agy|codex|claude|opencode|pi|gemini)")
+	model := fs.String("model", "", "Override investigator model")
+	printArgv := fs.Bool("print-argv", false, "Emit resolved launch plan JSON without executing")
+	printPrompt := fs.Bool("print-prompt", false, "Print strictly sanitized diagnostic prompt and exit")
+	printDiagnostic := fs.Bool("print-diagnostic", false, "Print strictly shareable fixed-vocabulary diagnostic JSON and exit")
+	probeOnly := fs.Bool("probe", false, "Report installed investigator harnesses and exit")
+	asJSON := fs.Bool("json", false, "Emit JSON output (for --probe or --print-argv)")
+	if err := fs.Parse(args); err != nil {
+		return egress.ExitIncomplete
+	}
+	cfg, err := egress.LoadPolicyOnly()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
+		return egress.ExitIncomplete
+	}
+	eng := egress.NewEngine(cfg)
+
+	if *probeOnly {
+		probe := eng.ProbeInvestigators()
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(probe)
+			return 0
+		}
+		if probe.DefaultHarness == "" {
+			fmt.Println("No supported interactive agent CLI found in PATH.")
+		} else {
+			fmt.Printf("Default investigator: %s (%s)\n", probe.DefaultDisplay, probe.DefaultHarness)
+		}
+		if len(probe.Available) > 0 {
+			fmt.Printf("Available CLIs: %s\n", strings.Join(probe.Available, ", "))
+		}
+		return 0
+	}
+
+	target := egress.InvestigateTarget{
+		EventID:       *eventID,
+		SessionID:     *sessionID,
+		SourceHarness: *sourceHarness,
+		Latest:        *latest,
+	}
+	if !target.Latest && target.EventID == "" && target.SessionID == "" {
+		target.Latest = true
+	}
+
+	requireHarness := !*printPrompt && !*printDiagnostic
+	plan, err := eng.ResolveInvestigatePlan(target, *harness, *model, requireHarness)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[egress-guard] investigate: %v\n", err)
+		return egress.ExitIncomplete
+	}
+
+	if *printDiagnostic {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(plan.Diagnostic)
+		return 0
+	}
+	if *printPrompt {
+		fmt.Print(plan.Prompt)
+		return 0
+	}
+	if *printArgv || *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(plan)
+		return 0
+	}
+	if !isTerminalFile(os.Stdin) || !isTerminalFile(os.Stdout) {
+		fmt.Fprintln(os.Stderr, "[egress-guard] investigate requires an interactive terminal (use --print-prompt or --print-argv in non-interactive environments)")
+		return egress.ExitIncomplete
+	}
+	if len(plan.Argv) == 0 {
+		fmt.Fprintln(os.Stderr, "[egress-guard] investigate: empty launcher argv")
+		return egress.ExitIncomplete
+	}
+	cmd := exec.Command(plan.Argv[0], plan.Argv[1:]...)
+	cmd.Dir = plan.Workdir
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			return ee.ExitCode()
+		}
+		fmt.Fprintf(os.Stderr, "[egress-guard] failed to launch %s: %v\n", plan.HarnessDisplay, err)
+		return egress.ExitIncomplete
 	}
 	return 0
 }
@@ -930,6 +1062,8 @@ func main() {
 		code = cmdResume(os.Args[2:])
 	case "events":
 		code = cmdEvents(os.Args[2:])
+	case "investigate":
+		code = cmdInvestigate(os.Args[2:])
 	case "setup-media":
 		code = cmdSetupMedia(os.Args[2:])
 	case "doctor-check":

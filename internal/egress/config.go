@@ -67,6 +67,12 @@ type PolicyConfig struct {
 
 	// Optional path to Pi models.json or managed local endpoints file for Pi local-model verification.
 	LocalModelsFile string `toml:"local_models_file"`
+
+	// Optional incident investigation settings (excluded from scanner PolicyHash).
+	InvestigateHarness string   `toml:"investigate_harness"` // "auto" (default) | "agy" | "codex" | "claude" | "opencode" | "pi" | "gemini"
+	InvestigateModel   string   `toml:"investigate_model"`   // Optional model override passed to the investigator harness
+	InvestigateWorkdir string   `toml:"investigate_workdir"` // Optional trusted working directory (defaults to neutral $HOME)
+	InvestigateCommand []string `toml:"investigate_command"` // Optional custom direct argv template ({prompt}, {workdir})
 }
 
 // PrivateConfig holds owner-only personal canaries (mode 0600, never committed or snapshotted).
@@ -373,7 +379,44 @@ func LoadConfig() (*Config, error) {
 	return cfg, nil
 }
 
+// LoadPolicyOnly loads policy.toml and resolved config/cache directories without ever
+// reading pii-private.toml or allow.toml (used by read-only diagnostic/investigate paths).
+func LoadPolicyOnly() (*Config, error) {
+	cfgDir := defaultConfigDir()
+	cacheDir := defaultCacheDir()
+	policyPath := strings.TrimSpace(os.Getenv("EGRESS_GUARD_POLICY"))
+	if policyPath == "" {
+		policyPath = filepath.Join(cfgDir, "policy.toml")
+	}
+	includeHost := true
+	cfg := &Config{
+		ConfigDir:   cfgDir,
+		CacheDir:    cacheDir,
+		PolicyPath:  policyPath,
+		CurrentUser: resolveCurrentUser(),
+		Policy: PolicyConfig{
+			IncludeCurrentHostname:      &includeHost,
+			PublicVisibilityTTLSeconds:  86400,
+			PrivateVisibilityTTLSeconds: 900,
+		},
+	}
+	if data, err := os.ReadFile(policyPath); err == nil {
+		if _, err := toml.Decode(string(data), &cfg.Policy); err != nil {
+			return nil, fmt.Errorf("parse policy %s: %w", policyPath, err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read policy %s: %w", policyPath, err)
+	}
+	return cfg, nil
+}
+
 func computePolicyHash(cfg *Config) string {
+	pol := cfg.Policy
+	// Diagnostic/investigation launcher preferences never affect scan results.
+	pol.InvestigateHarness = ""
+	pol.InvestigateModel = ""
+	pol.InvestigateWorkdir = ""
+	pol.InvestigateCommand = nil
 	h := sha256.New()
 	enc, _ := json.Marshal(struct {
 		Version     string
@@ -386,7 +429,7 @@ func computePolicyHash(cfg *Config) string {
 		Version:     Version,
 		CurrentUser: cfg.CurrentUser,
 		MediaID:     cfg.MediaExtractorIdentity(),
-		Policy:      cfg.Policy,
+		Policy:      pol,
 		Private:     cfg.Private,
 		Allow:       cfg.Allow,
 	})

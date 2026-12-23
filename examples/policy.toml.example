@@ -53,11 +53,19 @@ private_visibility_ttl_seconds = 900
 # Session egress circuit-breaker (both enabled by default):
 # - taint_on_ingest: passively grounds external-egress tools (websearch, webfetch, cloud subagents,
 #   remote MCPs, outbound curl/scp/gh) for a local-model session once it reads sensitive secrets/PII.
-#   Local tools stay 100% usable; stops even first-try obfuscated (base64/reversed/dashless) exfiltration.
-# - ground_on_tripwire: grounds all subsequent outbound egress tools for a session once any outbound
-#   tool call trips a blocking rule until you start a new session or run `egress-guard unlock`.
+#   Local tools remain usable while outbound egress tools are blocked until unlocked.
+# - ground_on_tripwire: grounds subsequent outbound egress tools for a session once a confirmed
+#   blocking policy violation occurs (incomplete inspections do not ground the session).
 # taint_on_ingest = true
 # ground_on_tripwire = true
 
 # Optional custom notifier argv receiving strictly sanitized JSON on stdin (e.g., i3 window-focus bridge):
 # notify_command = ["/path/to/custom-notify-bridge"]
+
+# Optional interactive incident investigator (`egress-guard investigate` & tray submenu):
+# Launches a fresh, read-only chat preloaded with a strictly sanitized incident diagnostic.
+# Defaults to "auto" (prefers the originating CLI if installed, then deterministic PATH lookup).
+# investigate_harness = "auto"   # auto | agy | codex | claude | opencode | pi | gemini
+# investigate_model = ""         # optional model override passed to the chosen CLI
+# investigate_workdir = ""       # optional trusted working directory (defaults to $HOME)
+# investigate_command = []       # optional custom launcher argv; supports {prompt} and {workdir} placeholders

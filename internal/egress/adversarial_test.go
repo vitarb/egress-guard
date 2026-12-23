@@ -87,8 +87,8 @@ func TestConfigDirectoryDecisions(t *testing.T) {
 		for path, want := range map[string]string{
 			".config/local-model": "allow", ".config/opencomputer": "allow",
 			".config/ghostty": "allow", ".config/gh-pages": "allow",
-			".config/gh": "force_ask", ".config/swarm/": "force_ask",
-			".config/gcloud": "force_ask", ".config/rclone": "force_ask",
+			".config/gh": "allow", ".config/swarm/": "allow",
+			".config/gcloud": "allow", ".config/rclone": "allow",
 			".config/gh/hosts.yml": "deny", ".aws/credentials": "deny",
 		} {
 			full := root + "/" + path
@@ -119,7 +119,8 @@ func TestShellGlobUsesActualMatches(t *testing.T) {
 		}
 	}
 	const search = "rg -n 'launch|stop|survive' tests/launch* tests/daily.py tests/*app* tests/native*"
-	check(search, "deny") // No concrete matches, keep the conservative rule.
+	check(search, "allow") // Clean empty local dir must not deny on hypothetical basename collisions.
+	check("cat tests/.en?", "deny")
 	if err := os.WriteFile(filepath.Join(dir, "eval_app.py"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -205,10 +206,6 @@ func TestAdversarialShellASTAndZeroFP(t *testing.T) {
 		"cat ~/.s3cfg",
 		"cat ~/.psql_history",
 		"cat /proc/self/environ",
-		"printenv OPENAI_API_KEY",
-		"/usr/bin/env",
-		"declare -p",
-		"export -p",
 		`python3 -c "print(open('.env').read())"`,
 	}
 	for _, cmd := range mustBlock {
@@ -224,6 +221,13 @@ func TestAdversarialShellASTAndZeroFP(t *testing.T) {
 		"git commit -m 'docs: explain .env.example and auth.json handling'",
 		"rg auth.json README.md",
 		"ls -la README.md",
+		"env",
+		"/usr/bin/env",
+		"printenv OPENAI_API_KEY",
+		"declare -p",
+		"export -p",
+		"set",
+		`python3 -c "import os; os.environ['CUDA_VISIBLE_DEVICES']='0'; print(os.environ.get('PATH'))"`,
 	}
 	for _, cmd := range mustAllow {
 		dec, reason, _ := eng.inspectToolInvocation("/tmp/proj", "run_command", map[string]any{"CommandLine": cmd})
@@ -675,13 +679,85 @@ func TestDeepSeekV02RedTeamRegressions(t *testing.T) {
 		`echo .env | xargs cat`,
 		`cat /proc/$$/environ`,
 		`cat /proc/$PPID/environ`,
-		`timeout -s KILL 1 env`,
-		`sudo -u root env`,
+		`timeout -s KILL 1 cat .env`,
+		`sudo -u root cat .env`,
+		`env FOO=1 cat .env`,
 	}
 	for _, cmd := range shellDenies {
 		dec, reason, _ := eng.inspectToolInvocation(td, "run_command", map[string]any{"CommandLine": cmd})
 		if dec != "deny" {
 			t.Errorf("shell bypass probe %q expected deny, got %s (%s)", cmd, dec, reason)
+		}
+	}
+}
+
+func TestEnvAndConfigDirHeuristicsRemoved(t *testing.T) {
+	eng := NewEngine(testConfig(t))
+	dir := t.TempDir()
+	fakeGH := "ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"
+
+	// Create a valid ZIP containing a secret so we can prove general interpreter CLI args
+	// do not trigger container dumps, while explicit `python3 -m zipfile -e` still inspects.
+	secretZip := filepath.Join(dir, "dataset.zip")
+	zipBytes := buildTestZIP(t, map[string][]byte{"secrets.txt": []byte("TOKEN=" + fakeGH)}, false)
+	if err := os.WriteFile(secretZip, zipBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	benignCmds := []string{
+		"env",
+		"printenv",
+		"printenv HOME",
+		"export -p",
+		"export FOO=bar",
+		"declare -p",
+		"typeset -p",
+		"set",
+		`python3 -c "import os; os.environ['X']='1'"`,
+		`node -e "console.log(process.env.NODE_ENV)"`,
+		"ls ~/.config/gh/",
+		"ls ~/.config/gcloud/",
+		"python3 eval.py " + secretZip,
+		"python3 -m zipfile -l " + secretZip,
+	}
+	for _, cmd := range benignCmds {
+		raw, _ := json.Marshal(map[string]any{
+			"hook_event_name": "PreToolUse", "session_id": "ses-env-clean", "cwd": dir,
+			"tool_name": "Bash", "tool_input": map[string]string{"command": cmd},
+		})
+		out, err := eng.HandleCodexHook(raw)
+		if err != nil || string(out) != "{}" {
+			t.Errorf("Codex %q expected clean allow, got %s err=%v", cmd, string(out), err)
+		}
+		agyRaw, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse", "conversationId": "conv-env-clean", "cwd": dir,
+			"toolCall": map[string]any{"name": "run_command", "args": map[string]string{"CommandLine": cmd}},
+		})
+		agyOut, aerr := eng.HandleAgyHook(agyRaw)
+		if aerr != nil || !strings.Contains(string(agyOut), `"decision":"allow"`) {
+			t.Errorf("AgY %q expected allow, got %s err=%v", cmd, string(agyOut), aerr)
+		}
+	}
+
+	// Zero events recorded and zero grounded sessions created by benign operations.
+	if evs, err := eng.ReadRecentEvents(20); err != nil || len(evs) != 0 {
+		t.Fatalf("expected 0 events for benign env/config/interpreter ops, got %+v err=%v", evs, err)
+	}
+	if locks, err := eng.ListLockedSessions(); err != nil || len(locks) != 0 {
+		t.Fatalf("expected 0 locked sessions, got %+v err=%v", locks, err)
+	}
+
+	// Concrete protected paths, env-prefix unwrapping, and explicit archive extraction MUST still deny.
+	mustDeny := []string{
+		"env FOO=1 cat .env",
+		"env -u PATH cat ~/.config/gh/hosts.yml",
+		"cat /proc/self/environ",
+		"python3 -m zipfile -e " + secretZip + " .",
+	}
+	for _, cmd := range mustDeny {
+		dec, reason, _ := eng.inspectToolInvocation(dir, "Bash", map[string]any{"command": cmd})
+		if dec != "deny" {
+			t.Errorf("expected deny for %q, got %s (%s)", cmd, dec, reason)
 		}
 	}
 }

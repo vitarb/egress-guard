@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // HandleOpenCodeHook processes OpenCode v2.6+ plugin checks cleanly without echoing raw secrets.
@@ -95,10 +96,17 @@ func (e *Engine) HandleGeminiHook(raw []byte) ([]byte, error) {
 
 	switch payload.HookEventName {
 	case "BeforeAgent":
+		start := time.Now()
 		blocked, err := e.scanTextBlocks(payload.Prompt, payload.CWD, "gemini:prompt")
 		if err != nil || len(blocked) == 0 {
 			return allowJSON, nil
 		}
+		e.RecordAuditEvent("Gemini CLI", "BeforeAgent", "block", payload.CWD, "", blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.SessionID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"decision": "deny",
 			"reason":   summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data).",
@@ -115,13 +123,19 @@ func (e *Engine) HandleGeminiHook(raw []byte) ([]byte, error) {
 		})
 
 	case "AfterTool":
+		start := time.Now()
 		respText := stringifyAny(payload.ToolResponse)
 		blocked, err := e.scanTextBlocks(respText, payload.CWD, "gemini:tool-response:"+payload.ToolName)
 		if err != nil || len(blocked) == 0 {
 			return allowJSON, nil
 		}
 		reason := summarizeFindings(blocked) + " — sensitive tool output detected; turn halted."
-		e.RecordAndNotify("Gemini CLI", "AfterTool", "block", payload.CWD, payload.ToolName, blocked, "policy.block")
+		e.RecordAndNotifyDetailed("Gemini CLI", "AfterTool", "block", payload.CWD, payload.ToolName, blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.SessionID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"decision":   "deny",
 			"reason":     reason,
@@ -190,8 +204,14 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 	switch payload.HookEventName {
 	case "beforeSubmitPrompt":
 		if paths := extractAttachmentPaths(); len(paths) > 0 {
-			decision, reason, _ := e.inspectToolInvocation(cwd, "read_file", map[string]any{"files": paths})
+			decision, reason, findings, meta := e.inspectToolInvocationDetailed(cwd, "read_file", map[string]any{"files": paths}, false)
+			meta.SessionID = payload.ConversationID
 			if decision == "deny" || decision == "incomplete" {
+				fb := ReasonPolicyBlock
+				if decision == "incomplete" {
+					fb = "media.incomplete"
+				}
+				e.RecordAuditEvent("Cursor", "beforeSubmitPrompt", "block", cwd, "read_file", findings, fb, meta)
 				return json.Marshal(map[string]any{
 					"continue":     false,
 					"user_message": reason,
@@ -203,10 +223,17 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 		if strings.TrimSpace(promptText) == "" {
 			promptText = payload.Text
 		}
+		start := time.Now()
 		blocked, err := e.scanTextBlocks(promptText, cwd, "cursor:prompt")
 		if err != nil || len(blocked) == 0 {
 			return json.Marshal(map[string]any{"continue": true})
 		}
+		e.RecordAuditEvent("Cursor", "beforeSubmitPrompt", "block", cwd, "", blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.ConversationID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		reason := summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data)."
 		return json.Marshal(map[string]any{
 			"continue":     false,
@@ -292,6 +319,7 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 		})
 
 	case "postToolUse":
+		start := time.Now()
 		respText := stringifyAny(payload.ToolOutput)
 		if strings.TrimSpace(respText) == "" {
 			respText = stringifyAny(payload.ToolResponse)
@@ -301,7 +329,12 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 			return json.Marshal(map[string]any{"continue": true})
 		}
 		reason := summarizeFindings(blocked) + " — sensitive tool output detected."
-		e.RecordAndNotify("Cursor", "postToolUse", "block", cwd, payload.ToolName, blocked, "policy.block")
+		e.RecordAndNotifyDetailed("Cursor", "postToolUse", "block", cwd, payload.ToolName, blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.ConversationID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return json.Marshal(map[string]any{
 			"continue":     false,
 			"permission":   "deny",
@@ -359,6 +392,7 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 
 	switch payload.AgentActionName {
 	case "pre_user_prompt":
+		start := time.Now()
 		promptText := strField("user_prompt", "prompt", "text")
 		if strings.TrimSpace(promptText) == "" {
 			promptText = payload.Prompt
@@ -367,6 +401,12 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 		if err != nil || len(blocked) == 0 {
 			return 0, ""
 		}
+		e.RecordAuditEvent("Windsurf", "pre_user_prompt", "block", cwd, "", blocked, ReasonPolicyBlock, EventMeta{
+			SessionID:  payload.TrajectoryID,
+			ReasonCode: ReasonPolicyBlock,
+			ElapsedMS:  time.Since(start).Milliseconds(),
+			HasElapsed: true,
+		})
 		return 2, summarizeFindings(blocked) + " (use a local zero-egress session for sensitive data)."
 
 	case "pre_read_code":
@@ -374,15 +414,16 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 		if fp == "" {
 			return 0, ""
 		}
-		decision, reason, findings := e.inspectToolInvocation(cwd, "read_file", map[string]any{"file_path": fp})
+		decision, reason, findings, meta := e.inspectToolInvocationDetailed(cwd, "read_file", map[string]any{"file_path": fp}, false)
+		meta.SessionID = payload.TrajectoryID
 		if decision != "deny" && decision != "incomplete" {
 			return 0, ""
 		}
-		fb := "policy.block"
+		fb := ReasonPolicyBlock
 		if decision == "incomplete" {
 			fb = "media.incomplete"
 		}
-		e.RecordAndNotify("Windsurf", "pre_read_code", "deny", cwd, "read_file", findings, fb)
+		e.RecordAndNotifyDetailed("Windsurf", "pre_read_code", "deny", cwd, "read_file", findings, fb, meta)
 		return 2, reason
 
 	case "pre_write_code":
@@ -397,15 +438,16 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 		if content := strField("content", "new_string", "code_content"); content != "" {
 			args["new_string"] = content
 		}
-		decision, reason, findings := e.inspectToolInvocation(cwd, "edit_file", args)
+		decision, reason, findings, meta := e.inspectToolInvocationDetailed(cwd, "edit_file", args, false)
+		meta.SessionID = payload.TrajectoryID
 		if decision != "deny" && decision != "incomplete" {
 			return 0, ""
 		}
-		fb := "policy.block"
+		fb := ReasonPolicyBlock
 		if decision == "incomplete" {
 			fb = "media.incomplete"
 		}
-		e.RecordAndNotify("Windsurf", "pre_write_code", "deny", cwd, "write_code", findings, fb)
+		e.RecordAndNotifyDetailed("Windsurf", "pre_write_code", "deny", cwd, "write_code", findings, fb, meta)
 		return 2, reason
 
 	case "pre_run_command":
@@ -436,6 +478,7 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 
 	case "post_read_code", "post_run_command", "post_mcp_tool_use":
 		// Windsurf post-hooks are observational (cannot block), so audit & alert if secrets surfaced.
+		start := time.Now()
 		text := stringifyAny(info)
 		blocked, err := e.scanTextBlocks(text, cwd, "windsurf:"+payload.AgentActionName)
 		if err == nil && len(blocked) > 0 {
@@ -443,7 +486,12 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 			if toolName == "" {
 				toolName = payload.AgentActionName
 			}
-			e.RecordAndNotify("Windsurf", payload.AgentActionName, "alert", cwd, toolName, blocked, "policy.block")
+			e.RecordAndNotifyDetailed("Windsurf", payload.AgentActionName, "alert", cwd, toolName, blocked, ReasonPolicyBlock, EventMeta{
+				SessionID:  payload.TrajectoryID,
+				ReasonCode: ReasonPolicyBlock,
+				ElapsedMS:  time.Since(start).Milliseconds(),
+				HasElapsed: true,
+			})
 			return 0, fmt.Sprintf("[egress-guard] %s", summarizeFindings(blocked))
 		}
 		return 0, ""

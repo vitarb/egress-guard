@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -59,7 +60,7 @@ func (e *Engine) scanStringWithURLDecodeOpts(cwd, location, raw string, strictPA
 
 // inspectUploadFile performs a bounded content & path check on any local file being
 // uploaded or piped to an outbound network command (plain text, .env, PDF, Office, archive, or image).
-func (e *Engine) inspectUploadFile(ctx context.Context, cwd, rawArg string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
+func (e *Engine) inspectUploadFile(ctx context.Context, cwd, cmdBase, rawArg string, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
 	rawArg = strings.TrimSpace(rawArg)
 	if rawArg == "" || rawArg == "-" || isURLString(rawArg) {
 		return
@@ -68,8 +69,10 @@ func (e *Engine) inspectUploadFile(ctx context.Context, cwd, rawArg string, dedu
 	if resolved == "" {
 		return
 	}
+	ext := sanitizeTargetExt(resolved)
 	if pf := e.ScanPathOnly(cwd, resolved, "", ProfileCloudSession); len(pf) > 0 {
 		*blocked = append(*blocked, pf...)
+		diag.recordBlock(cmdBase, ext, 0, false)
 		return
 	}
 
@@ -81,6 +84,7 @@ func (e *Engine) inspectUploadFile(ctx context.Context, cwd, rawArg string, dedu
 	if canonicalPath != diskPath {
 		if pf := e.ScanPathOnly(cwd, canonicalPath, "", ProfileCloudSession); len(pf) > 0 {
 			*blocked = append(*blocked, pf...)
+			diag.recordBlock(cmdBase, sanitizeTargetExt(canonicalPath), 0, false)
 			return
 		}
 	}
@@ -94,20 +98,24 @@ func (e *Engine) inspectUploadFile(ctx context.Context, cwd, rawArg string, dedu
 	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
 		return
 	}
-	if info.Size() > maxContainerExpandedSize {
+	fileSize := info.Size()
+	if fileSize > maxContainerExpandedSize {
 		*incomplete = true
 		*incompleteReason = "Blocked by egress-guard: upload file exceeds 16 MiB pre-egress inspection cap."
+		diag.recordIncomplete(ReasonUploadSizeCap, cmdBase, ext, fileSize, true)
 		return
 	}
 	data, rerr := io.ReadAll(io.LimitReader(f, maxContainerExpandedSize+1))
 	if rerr != nil || int64(len(data)) > maxContainerExpandedSize {
 		*incomplete = true
 		*incompleteReason = "Blocked by egress-guard: unreadable or oversized upload file."
+		diag.recordIncomplete(ReasonUploadReadError, cmdBase, ext, fileSize, true)
 		return
 	}
 	if ctx.Err() != nil {
 		*incomplete = true
 		*incompleteReason = "Incomplete upload inspection: hook deadline exceeded."
+		diag.recordIncomplete(ReasonUploadDeadline, cmdBase, ext, fileSize, true)
 		return
 	}
 
@@ -123,15 +131,22 @@ func (e *Engine) inspectUploadFile(ctx context.Context, cwd, rawArg string, dedu
 	if serr != nil {
 		*incomplete = true
 		*incompleteReason = "Blocked by egress-guard: upload file inspection failed."
+		diag.recordIncomplete(ReasonUploadExtractFailed, cmdBase, ext, fileSize, true)
 		return
 	}
 	for _, x := range cres.Findings {
 		if x.Action == ActionBlock && !x.Advisory {
 			*blocked = append(*blocked, x)
+			diag.recordBlock(cmdBase, ext, fileSize, true)
 		}
 	}
 	if cres.Incomplete {
 		*incomplete = true
+		rc := cres.ReasonCode
+		if rc == "" {
+			rc = ReasonUploadExtractFailed
+		}
+		diag.recordIncomplete(rc, cmdBase, ext, fileSize, true)
 		if len(cres.Warnings) > 0 {
 			*incompleteReason = "Incomplete upload inspection: " + cres.Warnings[0]
 		} else {
@@ -500,26 +515,40 @@ func shellCommandHasOutboundNetworkDepth(cmdLine string, depth int) bool {
 // inspectShellNetworkEgress inspects a shell command for outbound network exfiltration
 // and egress-guard anti-tampering ONLY. Pure local commands run with zero friction.
 func (e *Engine) inspectShellNetworkEgress(cwd, cmdLine string) (string, string, []Finding) {
+	dec, reason, findings, _ := e.inspectShellNetworkEgressDetailed(cwd, cmdLine)
+	return dec, reason, findings
+}
+
+func (e *Engine) inspectShellNetworkEgressDetailed(cwd, cmdLine string) (string, string, []Finding, EventMeta) {
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
 	defer cancel()
 	var blocked []Finding
 	incomplete := false
 	incompleteReason := ""
-	e.inspectShellNetworkEgressDepth(ctx, cwd, cmdLine, 0, newMediaDedupCache(), &blocked, &incomplete, &incompleteReason)
+	var diag inspectDiag
+	e.inspectShellNetworkEgressDepth(ctx, cwd, cmdLine, 0, newMediaDedupCache(), &blocked, &incomplete, &incompleteReason, &diag)
+	elapsed := time.Since(start).Milliseconds()
 	if len(blocked) > 0 {
-		return "deny", summarizeFindings(blocked), blocked
+		m := diag.blockMeta
+		m.ElapsedMS = elapsed
+		m.HasElapsed = true
+		return "deny", summarizeFindings(blocked), blocked, m
 	}
 	if incomplete {
-		return "incomplete", incompleteReason, nil
+		m := diag.incompleteMeta
+		m.ElapsedMS = elapsed
+		m.HasElapsed = true
+		return "incomplete", incompleteReason, nil, m
 	}
-	return "allow", "", nil
+	return "allow", "", nil, EventMeta{ElapsedMS: elapsed, HasElapsed: true}
 }
 
-func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLine string, depth int, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string) {
+func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLine string, depth int, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
 	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
 		return
 	}
-	addTamperBlock := func(desc, raw string) {
+	addTamperBlock := func(cmdBase, desc, raw string) {
 		*blocked = append(*blocked, Finding{
 			RuleID:      "shell.guard-tamper",
 			Category:    "secret",
@@ -531,19 +560,24 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			Redacted:    "<REDACTED:CMD>",
 			Source:      "hook",
 		})
+		diag.recordBlock(cmdBase, "", 0, false)
 	}
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	prog, err := parser.Parse(strings.NewReader(cmdLine), "cmd")
 	if err != nil {
 		// Unparseable shell command: still guard tamper & obvious network clients.
 		low := strings.ToLower(cmdLine)
-		if isGuardStatePath(low) || strings.Contains(low, "egress-guard unlock") || strings.Contains(low, "egress-guard allow") {
-			addTamperBlock("Agent shell command may not tamper with egress-guard state", "egress-guard-state")
+		if isGuardStatePath(low) || strings.Contains(low, "egress-guard unlock") || strings.Contains(low, "egress-guard allow") || strings.Contains(low, "egress-guard pause") {
+			addTamperBlock("egress-guard", "Agent shell command may not tamper with egress-guard state", "egress-guard-state")
 			return
 		}
 		for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
 			if strings.Contains(low, tok) {
+				before := len(*blocked)
 				e.scanStringWithURLDecodeOpts(cwd, "shell-egress", cmdLine, true, blocked)
+				if len(*blocked) > before {
+					diag.recordBlock(strings.TrimSpace(tok), "", 0, false)
+				}
 				break
 			}
 		}
@@ -559,7 +593,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			switch sn := sub.(type) {
 			case *syntax.Redirect:
 				if sn.Word != nil && (sn.Op == syntax.RdrIn || sn.Op == syntax.RdrInOut) {
-					e.inspectUploadFile(ctx, cwd, evalShellWord(sn.Word), dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, "", evalShellWord(sn.Word), dedup, blocked, incomplete, incompleteReason, diag)
 				}
 			case *syntax.CallExpr:
 				if len(sn.Args) == 0 {
@@ -573,7 +607,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 					if strings.HasPrefix(a, "-") {
 						continue
 					}
-					e.inspectUploadFile(ctx, cwd, a, dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, cb, a, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 			}
 			return true
@@ -592,7 +626,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			if len(n.Redirs) > 0 && n.Cmd != nil && nodeHasNonLoopbackNetworkCall(n.Cmd) {
 				for _, r := range n.Redirs {
 					if r.Word != nil && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
-						e.inspectUploadFile(ctx, cwd, evalShellWord(r.Word), dedup, blocked, incomplete, incompleteReason)
+						e.inspectUploadFile(ctx, cwd, "", evalShellWord(r.Word), dedup, blocked, incomplete, incompleteReason, diag)
 					}
 				}
 			}
@@ -607,24 +641,24 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			}
 			// Anti-tamper: local models may not clear egress-guard grounding/quarantine/allowlist state.
 			if isGuardTamperSubcmd(cmdBase, args) {
-				addTamperBlock("Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
+				addTamperBlock(cmdBase, "Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
 				return true
 			}
 			for _, a := range args {
 				if isGuardStatePath(a) {
-					addTamperBlock("Agent shell command may not access egress-guard state directory", a)
+					addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", a)
 					return true
 				}
 			}
 			// Recurse into nested `sh -c` / `bash -c` / `eval`.
 			if cmdBase == "eval" && len(args) > 0 {
-				e.inspectShellNetworkEgressDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason)
+				e.inspectShellNetworkEgressDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, diag)
 				return true
 			}
 			if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
 				for i := 0; i < len(args); i++ {
 					if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
-						e.inspectShellNetworkEgressDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason)
+						e.inspectShellNetworkEgressDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, diag)
 					}
 				}
 				return true
@@ -636,7 +670,7 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 					if (args[i] == "-c" || args[i] == "-e" || args[i] == "-r") && i+1 < len(args) {
 						code := args[i+1]
 						if strings.Contains(strings.ToLower(code), "egress-grounded") {
-							addTamperBlock("Inline script may not access egress-guard grounded state", cmdBase+":tamper")
+							addTamperBlock(cmdBase, "Inline script may not access egress-guard grounded state", cmdBase+":tamper")
 							continue
 						}
 						if !reInlineNetworkAPI.MatchString(code) {
@@ -656,10 +690,14 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 								continue
 							}
 						}
+						before := len(*blocked)
 						e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, code, true, blocked)
+						if len(*blocked) > before {
+							diag.recordBlock(cmdBase, "", 0, false)
+						}
 						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
 							if len(m) >= 2 {
-								e.inspectUploadFile(ctx, cwd, m[1], dedup, blocked, incomplete, incompleteReason)
+								e.inspectUploadFile(ctx, cwd, cmdBase, m[1], dedup, blocked, incomplete, incompleteReason, diag)
 							}
 						}
 					}
@@ -671,9 +709,13 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				if isStrictlyLoopbackHTTPCommand(args) {
 					return true
 				}
+				before := len(*blocked)
 				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
+				if len(*blocked) > before {
+					diag.recordBlock(cmdBase, "", 0, false)
+				}
 				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-					e.inspectUploadFile(ctx, cwd, p, dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 				return true
 			}
@@ -682,17 +724,25 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				if isStrictlyLoopbackRemoteTransfer(args) {
 					return true
 				}
+				before := len(*blocked)
 				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
+				if len(*blocked) > before {
+					diag.recordBlock(cmdBase, "", 0, false)
+				}
 				for _, src := range extractTransferSourcePaths(args) {
-					e.inspectUploadFile(ctx, cwd, src, dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, cmdBase, src, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 				return true
 			}
 
 			if isAlwaysNetworkEgressCmd(cmdBase, args) {
+				before := len(*blocked)
 				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
+				if len(*blocked) > before {
+					diag.recordBlock(cmdBase, "", 0, false)
+				}
 				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-					e.inspectUploadFile(ctx, cwd, p, dedup, blocked, incomplete, incompleteReason)
+					e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 				return true
 			}

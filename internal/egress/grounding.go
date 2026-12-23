@@ -733,11 +733,15 @@ func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cw
 	if outbound {
 		if rec, ok := e.IsSessionEgressGrounded(harnessLabel, sessionID); ok {
 			e.backfillGroundedNav(harnessLabel, sessionID, cwd)
-			e.RecordAndNotify(harnessLabel, event, "grounded", cwd, toolName, nil, "session.egress-grounded")
+			e.RecordAndNotifyDetailed(harnessLabel, event, "grounded", cwd, toolName, nil, ReasonSessionGrounded, EventMeta{
+				SessionID:  sessionID,
+				ReasonCode: ReasonSessionGrounded,
+			})
 			return "deny", formatGroundedBlockReason(rec), nil
 		}
 	}
-	decision, reason, findings := e.inspectToolInvocationOpts(cwd, toolName, args, outbound)
+	decision, reason, findings, meta := e.inspectToolInvocationDetailed(cwd, toolName, args, outbound)
+	meta.SessionID = sessionID
 	// Agy asks the operator when media inspection is incomplete. Other
 	// harnesses deny it. A confirmation is never a block or a retry.
 	if decision == "incomplete" && harnessLabel == "Antigravity" {
@@ -746,7 +750,7 @@ func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cw
 	if decision == "allow" || decision == "force_ask" {
 		return decision, reason, findings
 	}
-	fb := "policy.block"
+	fb := ReasonPolicyBlock
 	notifyDecision := decision
 	if decision == "incomplete" {
 		fb = "media.incomplete"
@@ -755,7 +759,7 @@ func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cw
 	if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
 		e.GroundSessionEgressDetailed(harnessLabel, sessionID, "tripwire", toolName, summarizeRuleList(findings), cwd)
 	}
-	e.RecordAndNotify(harnessLabel, event, notifyDecision, cwd, toolName, findings, fb)
+	e.RecordAndNotifyDetailed(harnessLabel, event, notifyDecision, cwd, toolName, findings, fb, meta)
 	return decision, reason, findings
 }
 

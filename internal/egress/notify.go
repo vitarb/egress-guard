@@ -2,6 +2,8 @@ package egress
 
 import (
 	"bufio"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -23,15 +25,110 @@ const (
 )
 
 var (
-	reSafeRuleID = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,64}$`)
-	reSafeHexFP  = regexp.MustCompile(`^[a-fA-F0-9]{8,32}$`)
-	reSafeTool   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
-	reDigitsOnly = regexp.MustCompile(`^[0-9]{1,20}$`)
+	reSafeRuleID    = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,64}$`)
+	reSafeHexFP     = regexp.MustCompile(`^[a-fA-F0-9]{8,32}$`)
+	reSafeTool      = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,48}$`)
+	reDigitsOnly    = regexp.MustCompile(`^[0-9]{1,20}$`)
+	reSafeSessionID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+
+	allowedReasonCodes = map[string]bool{
+		ReasonPolicyBlock:           true,
+		ReasonSessionGrounded:       true,
+		ReasonSessionQuarantined:    true,
+		ReasonHookDeadlineExceeded:  true,
+		ReasonContainerSizeCap:      true,
+		ReasonContainerReadError:    true,
+		ReasonArchiveExpansionCap:   true,
+		ReasonArchiveMemberCap:      true,
+		ReasonArchiveDepthCap:       true,
+		ReasonArchiveEncrypted:      true,
+		ReasonArchiveUnreadable:     true,
+		ReasonPDFSuspectedEncrypted: true,
+		ReasonPDFToTextMissing:      true,
+		ReasonPDFExtractTimeout:     true,
+		ReasonPDFExtractFailed:      true,
+		ReasonPDFNoTextLayer:        true,
+		ReasonPDFOCRCapped:          true,
+		ReasonPDFRenderFailed:       true,
+		ReasonMediaHelperUnavail:    true,
+		ReasonMediaExtractFailed:    true,
+		ReasonMediaPartialExtract:   true,
+		ReasonMediaImageBudget:      true,
+		ReasonUploadSizeCap:         true,
+		ReasonUploadReadError:       true,
+		ReasonUploadDeadline:        true,
+		ReasonUploadExtractFailed:   true,
+	}
+
+	allowedCmdBases = map[string]bool{
+		"cat": true, "head": true, "tail": true, "less": true, "more": true,
+		"rg": true, "grep": true, "egrep": true, "fgrep": true, "ag": true,
+		"find": true, "ls": true, "sed": true, "awk": true, "jq": true,
+		"unzip": true, "zipinfo": true, "tar": true, "gzip": true, "gunzip": true,
+		"zcat": true, "gzcat": true, "pdftotext": true, "pdfinfo": true,
+		"curl": true, "wget": true, "scp": true, "rsync": true, "ssh": true,
+		"gh": true, "glab": true, "aws": true, "gcloud": true, "rclone": true,
+		"python": true, "python3": true, "node": true, "ruby": true, "perl": true, "php": true,
+		"bash": true, "sh": true, "zsh": true, "base64": true, "dd": true,
+		"xxd": true, "od": true, "hexdump": true, "strings": true,
+		"egress-guard": true, "git": true, "docker": true, "podman": true,
+		"npm": true, "pnpm": true, "yarn": true, "cargo": true, "go": true,
+	}
+
+	allowedTargetExts = map[string]bool{
+		".zip": true, ".tar": true, ".gz": true, ".tgz": true, ".jar": true,
+		".pdf": true, ".docx": true, ".xlsx": true, ".pptx": true, ".odt": true, ".ods": true, ".odp": true,
+		".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".tif": true, ".tiff": true, ".bmp": true,
+		".env": true, ".pem": true, ".key": true, ".p12": true, ".pfx": true, ".kdbx": true, ".jks": true, ".ppk": true,
+		".json": true, ".yaml": true, ".yml": true, ".toml": true, ".csv": true, ".jsonl": true,
+		".txt": true, ".md": true, ".xml": true, ".sql": true, ".conf": true, ".cfg": true, ".ini": true,
+		".sh": true, ".py": true, ".js": true, ".ts": true, ".go": true, ".rs": true,
+	}
 )
 
-// NotifyEvent is a strictly sanitized egress block event safe for desktop notification
-// daemons and append-only audit logs (zero raw secrets, prompts, commands, or full paths).
+// EventMeta carries strictly sanitized, fixed-vocabulary diagnostic metadata for audit records.
+type EventMeta struct {
+	SessionID   string
+	ReasonCode  string
+	CmdBase     string
+	TargetExt   string
+	TargetBytes int64
+	HasBytes    bool
+	ElapsedMS   int64
+	HasElapsed  bool
+}
+
+// NotifyEvent is a strictly sanitized local audit record (0600 events.jsonl).
+// Never stores raw secrets, raw commands, full paths, or CWD.
 type NotifyEvent struct {
+	ID           string   `json:"id,omitempty"`
+	Timestamp    string   `json:"timestamp"`
+	Harness      string   `json:"harness"`
+	Event        string   `json:"event"`
+	Decision     string   `json:"decision"`
+	AuditOnly    bool     `json:"audit_only,omitempty"`
+	Workspace    string   `json:"workspace"`
+	SessionID    string   `json:"session_id,omitempty"`
+	Tool         string   `json:"tool,omitempty"`
+	Rules        []string `json:"rules"`
+	Fingerprints []string `json:"fingerprints,omitempty"`
+	ReasonCode   string   `json:"reason_code,omitempty"`
+	CmdBase      string   `json:"cmd_base,omitempty"`
+	TargetExt    string   `json:"target_ext,omitempty"`
+	TargetBytes  *int64   `json:"target_bytes,omitempty"`
+	ElapsedMS    *int64   `json:"elapsed_ms,omitempty"`
+	Summary      string   `json:"summary,omitempty"`
+	Urgency      string   `json:"urgency"` // "normal" | "critical"
+	RepeatCount  int      `json:"repeat_count"`
+	WindowID     string   `json:"window_id,omitempty"`
+	Title        string   `json:"title"`
+	Body         string   `json:"body"`
+}
+
+// DesktopNotification is the minimal, bounded projection dispatched to desktop notifiers
+// (notify-send / osascript / custom notify_command). Never includes session IDs, CWD, or prose.
+type DesktopNotification struct {
+	ID           string   `json:"id,omitempty"`
 	Timestamp    string   `json:"timestamp"`
 	Harness      string   `json:"harness"`
 	Event        string   `json:"event"`
@@ -40,11 +137,243 @@ type NotifyEvent struct {
 	Tool         string   `json:"tool,omitempty"`
 	Rules        []string `json:"rules"`
 	Fingerprints []string `json:"fingerprints,omitempty"`
-	Urgency      string   `json:"urgency"` // "normal" | "critical"
+	ReasonCode   string   `json:"reason_code,omitempty"`
+	Urgency      string   `json:"urgency"`
 	RepeatCount  int      `json:"repeat_count"`
 	WindowID     string   `json:"window_id,omitempty"`
 	Title        string   `json:"title"`
 	Body         string   `json:"body"`
+}
+
+// ShareableDiagnostic is the fixed-vocabulary projection safe to paste into external issues or
+// seed into interactive investigation chats (no fingerprints, raw paths, or saved free-form prose).
+type ShareableDiagnostic struct {
+	ID          string   `json:"id,omitempty"`
+	Timestamp   string   `json:"timestamp"`
+	Harness     string   `json:"harness"`
+	Event       string   `json:"event"`
+	Decision    string   `json:"decision"`
+	AuditOnly   bool     `json:"audit_only,omitempty"`
+	Tool        string   `json:"tool,omitempty"`
+	Rules       []string `json:"rules"`
+	ReasonCode  string   `json:"reason_code,omitempty"`
+	CmdBase     string   `json:"cmd_base,omitempty"`
+	TargetExt   string   `json:"target_ext,omitempty"`
+	TargetBytes *int64   `json:"target_bytes,omitempty"`
+	ElapsedMS   *int64   `json:"elapsed_ms,omitempty"`
+	Explanation string   `json:"explanation"`
+}
+
+func generateEventID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%016x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func sanitizeSessionID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if reSafeSessionID.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+func sanitizeReasonCode(raw string) string {
+	r := strings.TrimSpace(raw)
+	if allowedReasonCodes[r] {
+		return r
+	}
+	return ""
+}
+
+func sanitizeCmdBase(raw string) string {
+	c := strings.ToLower(strings.TrimSpace(filepath.Base(strings.TrimSpace(raw))))
+	if c == "" || c == "." || c == "/" {
+		return ""
+	}
+	if allowedCmdBases[c] {
+		return c
+	}
+	return "other"
+}
+
+func sanitizeTargetExt(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	ext := strings.ToLower(s)
+	if !strings.HasPrefix(ext, ".") {
+		ext = strings.ToLower(filepath.Ext(s))
+	}
+	if allowedTargetExts[ext] {
+		return ext
+	}
+	// Handle dotfiles like .env or .env.local
+	base := strings.ToLower(filepath.Base(s))
+	if base == ".env" || strings.HasPrefix(base, ".env.") {
+		return ".env"
+	}
+	return ""
+}
+
+func formatCompactBytes(n int64) string {
+	if n < 0 {
+		return ""
+	}
+	const (
+		kib = 1024
+		mib = 1024 * 1024
+	)
+	if n >= mib {
+		return fmt.Sprintf("%.1f MiB", float64(n)/float64(mib))
+	}
+	if n >= kib {
+		return fmt.Sprintf("%.1f KiB", float64(n)/float64(kib))
+	}
+	return fmt.Sprintf("%d B", n)
+}
+
+// ExplainEvent reconstructs a crisp, fixed-vocabulary plain-English explanation from validated fields.
+func ExplainEvent(ev NotifyEvent) string {
+	rc := sanitizeReasonCode(ev.ReasonCode)
+	var base string
+	switch rc {
+	case ReasonHookDeadlineExceeded:
+		base = "Hook inspection timed out before completing"
+	case ReasonContainerSizeCap:
+		base = "File exceeded the 16 MiB pre-read inspection cap"
+	case ReasonContainerReadError:
+		base = "Container or document could not be read for inspection"
+	case ReasonArchiveExpansionCap:
+		base = "Archive expansion cap exceeded during inspection"
+	case ReasonArchiveMemberCap:
+		base = "Archive exceeded the 256-member inspection cap"
+	case ReasonArchiveDepthCap:
+		base = "Nested archive exceeded the depth-2 inspection cap"
+	case ReasonArchiveEncrypted:
+		base = "Encrypted archive entry cannot be inspected"
+	case ReasonArchiveUnreadable:
+		base = "Archive could not be decoded for inspection"
+	case ReasonPDFSuspectedEncrypted:
+		base = "PDF appears encrypted and cannot be inspected"
+	case ReasonPDFToTextMissing:
+		base = "pdftotext is unavailable for PDF inspection"
+	case ReasonPDFExtractTimeout:
+		base = "PDF text extraction timed out"
+	case ReasonPDFExtractFailed:
+		base = "PDF text extraction failed"
+	case ReasonPDFNoTextLayer:
+		base = "PDF has no text layer and OCR is unavailable"
+	case ReasonPDFOCRCapped:
+		base = "Scanned PDF exceeded the image-only OCR page cap"
+	case ReasonPDFRenderFailed:
+		base = "PDF page rendering failed during OCR inspection"
+	case ReasonMediaHelperUnavail:
+		base = "Offline media OCR/barcode helper is not configured"
+	case ReasonMediaExtractFailed:
+		base = "Offline media OCR/barcode extraction failed"
+	case ReasonMediaPartialExtract:
+		base = "Media inspection was partial (frame, size, or metadata cap)"
+	case ReasonMediaImageBudget:
+		base = "Embedded image OCR budget exceeded"
+	case ReasonUploadSizeCap:
+		base = "Outbound upload file exceeded the 16 MiB inspection cap"
+	case ReasonUploadReadError:
+		base = "Outbound upload file could not be read"
+	case ReasonUploadDeadline:
+		base = "Outbound upload inspection timed out"
+	case ReasonUploadExtractFailed:
+		base = "Outbound upload inspection failed"
+	case ReasonSessionGrounded:
+		base = "Outbound egress is grounded for this session"
+	case ReasonSessionQuarantined:
+		base = "Session is quarantined due to retained blocked history"
+	}
+	if base == "" {
+		primaryRule := ""
+		if len(ev.Rules) > 0 {
+			primaryRule = strings.ToLower(strings.TrimSpace(ev.Rules[0]))
+		}
+		switch {
+		case primaryRule == "shell.guard-tamper":
+			base = "Blocked attempt to modify egress-guard state or policy"
+		case primaryRule == "shell.sensitive-glob":
+			base = "Blocked wildcard matching a protected credential path"
+		case strings.HasPrefix(primaryRule, "file."):
+			base = "Blocked access to a protected credential or key file"
+		case primaryRule == "pii.payment-card":
+			base = "Blocked Luhn-validated payment card number"
+		case primaryRule == "pii.ssn-contextual":
+			base = "Blocked contextual US Social Security Number"
+		case primaryRule == "pii.iban":
+			base = "Blocked validated IBAN"
+		case primaryRule == "pii.exif-gps":
+			base = "Blocked image containing EXIF GPS coordinates"
+		case primaryRule == "pii.banned-word" || primaryRule == "policy.banned-word":
+			base = "Blocked configured banned word or phrase"
+		case strings.HasPrefix(primaryRule, "pii."):
+			base = "Blocked configured private PII"
+		case strings.HasPrefix(primaryRule, "crypto."):
+			base = "Blocked cryptocurrency wallet or key material"
+		case strings.HasPrefix(primaryRule, "secret."):
+			base = "Blocked detected credential or secret"
+		case primaryRule == "media.incomplete":
+			base = "Document or media inspection was incomplete"
+		default:
+			base = "Blocked by egress policy"
+		}
+	}
+
+	var details []string
+	if ext := sanitizeTargetExt(ev.TargetExt); ext != "" {
+		details = append(details, strings.ToUpper(strings.TrimPrefix(ext, ".")))
+	}
+	if ev.TargetBytes != nil && *ev.TargetBytes > 0 {
+		details = append(details, formatCompactBytes(*ev.TargetBytes))
+	}
+	if cmd := sanitizeCmdBase(ev.CmdBase); cmd != "" && cmd != "other" {
+		details = append(details, cmd)
+	}
+	if len(details) > 0 {
+		return base + " (" + strings.Join(details, ", ") + ")"
+	}
+	return base
+}
+
+// ToShareableDiagnostic builds the strictly sanitized, fixed-vocabulary projection of ev.
+func (ev NotifyEvent) ToShareableDiagnostic() ShareableDiagnostic {
+	var safeRules []string
+	for _, r := range ev.Rules {
+		if reSafeRuleID.MatchString(strings.TrimSpace(r)) {
+			safeRules = append(safeRules, strings.TrimSpace(r))
+		}
+	}
+	if len(safeRules) == 0 {
+		safeRules = []string{ReasonPolicyBlock}
+	}
+	var cmdBase string
+	if c := sanitizeCmdBase(ev.CmdBase); c != "" {
+		cmdBase = c
+	}
+	return ShareableDiagnostic{
+		ID:          ev.ID,
+		Timestamp:   ev.Timestamp,
+		Harness:     harnessDisplayName(ev.Harness),
+		Event:       sanitizeToolLabel(ev.Event),
+		Decision:    sanitizeToolLabel(ev.Decision),
+		AuditOnly:   ev.AuditOnly,
+		Tool:        sanitizeToolLabel(ev.Tool),
+		Rules:       safeRules,
+		ReasonCode:  sanitizeReasonCode(ev.ReasonCode),
+		CmdBase:     cmdBase,
+		TargetExt:   sanitizeTargetExt(ev.TargetExt),
+		TargetBytes: ev.TargetBytes,
+		ElapsedMS:   ev.ElapsedMS,
+		Explanation: ExplainEvent(ev),
+	}
 }
 
 type notifyState struct {
@@ -137,48 +466,99 @@ func (e *Engine) notifyStatePath() string {
 	return filepath.Join(e.Cfg.CacheDir, "notify-state.json")
 }
 
-func (e *Engine) appendEventLog(ev NotifyEvent) {
-	p := e.eventsLogPath()
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return
-	}
-	if st, err := os.Stat(p); err == nil && st.Size() >= maxEventsLogBytes {
-		_ = os.Rename(p, p+".1")
-	}
-	b, err := json.Marshal(ev)
-	if err != nil {
-		return
-	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return
-	}
-	_, _ = f.Write(append(b, '\n'))
-	_ = f.Close()
+func (e *Engine) eventsLockPath() string {
+	return filepath.Join(e.Cfg.CacheDir, "events.lock")
 }
 
-// ReadRecentEvents returns up to limit recent sanitized block events (newest last).
+func (e *Engine) withEventsLock(fn func() error) error {
+	if err := os.MkdirAll(e.Cfg.CacheDir, 0o700); err != nil {
+		return err
+	}
+	lf, lerr := os.OpenFile(e.eventsLockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	if lerr == nil {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
+		defer func() {
+			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+			_ = lf.Close()
+		}()
+	}
+	return fn()
+}
+
+func (e *Engine) appendEventLog(ev NotifyEvent) {
+	_ = e.withEventsLock(func() error {
+		p := e.eventsLogPath()
+		if st, err := os.Stat(p); err == nil && st.Size() >= maxEventsLogBytes {
+			_ = os.Rename(p, p+".1")
+		}
+		b, err := json.Marshal(ev)
+		if err != nil {
+			return err
+		}
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return err
+		}
+		_ = f.Chmod(0o600)
+		_, _ = f.Write(append(b, '\n'))
+		_ = f.Close()
+		return nil
+	})
+}
+
+func readEventsFile(path string) ([]NotifyEvent, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, 0, nil
+		}
+		return nil, 0, err
+	}
+	defer f.Close()
+
+	var out []NotifyEvent
+	corrupt := 0
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 16*1024), 512*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ev NotifyEvent
+		if json.Unmarshal([]byte(line), &ev) == nil && ev.Timestamp != "" {
+			out = append(out, ev)
+		} else {
+			corrupt++
+		}
+	}
+	if serr := sc.Err(); serr != nil {
+		return out, corrupt, serr
+	}
+	return out, corrupt, nil
+}
+
+// ReadRecentEvents returns up to limit recent sanitized block events across rotated generations (newest last).
 func (e *Engine) ReadRecentEvents(limit int) ([]NotifyEvent, error) {
 	if limit <= 0 {
 		limit = 20
 	}
-	f, err := os.Open(e.eventsLogPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
 	var all []NotifyEvent
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 16*1024), 512*1024)
-	for sc.Scan() {
-		var ev NotifyEvent
-		if json.Unmarshal(sc.Bytes(), &ev) == nil && ev.Timestamp != "" {
-			all = append(all, ev)
+	err := e.withEventsLock(func() error {
+		prev, _, perr := readEventsFile(e.eventsLogPath() + ".1")
+		if perr != nil {
+			return perr
 		}
+		cur, _, cerr := readEventsFile(e.eventsLogPath())
+		if cerr != nil {
+			return cerr
+		}
+		all = append(all, prev...)
+		all = append(all, cur...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if len(all) > limit {
 		all = all[len(all)-limit:]
@@ -186,13 +566,61 @@ func (e *Engine) ReadRecentEvents(limit int) ([]NotifyEvent, error) {
 	return all, nil
 }
 
-// ClearRecentEvents truncates the local sanitized events log and notification cooldown state.
-func (e *Engine) ClearRecentEvents() error {
-	_ = os.Remove(e.notifyStatePath())
-	if err := os.Remove(e.eventsLogPath()); err != nil && !os.IsNotExist(err) {
-		return err
+// FindEventByID looks up an event by exact ID or unambiguous prefix across retained event logs.
+// Returns (event, ambiguousMatches, corruptCount, err).
+func (e *Engine) FindEventByID(id string) (*NotifyEvent, int, int, error) {
+	needle := strings.ToLower(strings.TrimSpace(id))
+	if needle == "" {
+		return nil, 0, 0, fmt.Errorf("empty event ID")
 	}
-	return nil
+	var matched []NotifyEvent
+	totalCorrupt := 0
+	err := e.withEventsLock(func() error {
+		for _, path := range []string{e.eventsLogPath() + ".1", e.eventsLogPath()} {
+			evs, c, rerr := readEventsFile(path)
+			totalCorrupt += c
+			if rerr != nil {
+				return rerr
+			}
+			for _, ev := range evs {
+				eid := strings.ToLower(strings.TrimSpace(ev.ID))
+				if eid == "" {
+					continue
+				}
+				if eid == needle {
+					matched = []NotifyEvent{ev}
+					return nil
+				}
+				if len(needle) >= 6 && strings.HasPrefix(eid, needle) {
+					matched = append(matched, ev)
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, 0, totalCorrupt, err
+	}
+	if len(matched) == 0 {
+		return nil, 0, totalCorrupt, nil
+	}
+	if len(matched) > 1 {
+		return nil, len(matched), totalCorrupt, nil
+	}
+	cp := matched[0]
+	return &cp, 0, totalCorrupt, nil
+}
+
+// ClearRecentEvents truncates all retained local sanitized events logs and notification cooldown state.
+func (e *Engine) ClearRecentEvents() error {
+	return e.withEventsLock(func() error {
+		_ = os.Remove(e.notifyStatePath())
+		_ = os.Remove(e.eventsLogPath() + ".1")
+		if err := os.Remove(e.eventsLogPath()); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	})
 }
 
 func (e *Engine) loadNotifyState() notifyState {
@@ -324,16 +752,14 @@ func (e *Engine) updateNotifyState(harness, workspace, primaryRule string, now t
 // RecordAndNotify appends a strictly sanitized audit entry and (when enabled and within
 // anti-spam limits) fires a non-blocking desktop notification with zero raw secrets.
 func (e *Engine) RecordAndNotify(harness, event, decision, cwd, tool string, findings []Finding, fallbackRule string) {
-	if e == nil || e.Cfg == nil {
-		return
-	}
-	now := time.Now().UTC()
+	e.RecordAndNotifyDetailed(harness, event, decision, cwd, tool, findings, fallbackRule, EventMeta{})
+}
+
+func buildAuditEvent(harness, event, decision, cwd, tool string, findings []Finding, fallbackRule string, meta EventMeta, auditOnly bool, repeatCount int, urgency string, now time.Time) NotifyEvent {
 	ws := sanitizeWorkspaceLabel(cwd)
 	safeTool := sanitizeToolLabel(tool)
 	rules, fps := sanitizeRulesAndFPs(findings, fallbackRule)
 	wid := sanitizeWindowID(os.Getenv("WINDOWID"))
-
-	repeatCount, urgency, shouldSend := e.updateNotifyState(harness, ws, rules[0], now)
 
 	title := fmt.Sprintf("egress-guard · %s · %s", harness, ws)
 	if urgency == "critical" {
@@ -349,20 +775,49 @@ func (e *Engine) RecordAndNotify(harness, event, decision, cwd, tool string, fin
 	}
 
 	ev := NotifyEvent{
-		Timestamp:    now.Format(time.RFC3339),
+		ID:           generateEventID(),
+		Timestamp:    now.Format(time.RFC3339Nano),
 		Harness:      harness,
 		Event:        event,
 		Decision:     decision,
+		AuditOnly:    auditOnly,
 		Workspace:    ws,
+		SessionID:    sanitizeSessionID(meta.SessionID),
 		Tool:         safeTool,
 		Rules:        rules,
 		Fingerprints: fps,
+		ReasonCode:   sanitizeReasonCode(meta.ReasonCode),
+		CmdBase:      sanitizeCmdBase(meta.CmdBase),
+		TargetExt:    sanitizeTargetExt(meta.TargetExt),
 		Urgency:      urgency,
 		RepeatCount:  repeatCount,
 		WindowID:     wid,
 		Title:        title,
 		Body:         body,
 	}
+	if meta.HasBytes && meta.TargetBytes >= 0 {
+		v := meta.TargetBytes
+		ev.TargetBytes = &v
+	}
+	if meta.HasElapsed && meta.ElapsedMS >= 0 {
+		v := meta.ElapsedMS
+		ev.ElapsedMS = &v
+	}
+	ev.Summary = ExplainEvent(ev)
+	return ev
+}
+
+// RecordAndNotifyDetailed records a structured sanitized audit entry and optionally dispatches a minimal desktop toast.
+func (e *Engine) RecordAndNotifyDetailed(harness, event, decision, cwd, tool string, findings []Finding, fallbackRule string, meta EventMeta) {
+	if e == nil || e.Cfg == nil {
+		return
+	}
+	now := time.Now().UTC()
+	ws := sanitizeWorkspaceLabel(cwd)
+	rules, _ := sanitizeRulesAndFPs(findings, fallbackRule)
+
+	repeatCount, urgency, shouldSend := e.updateNotifyState(harness, ws, rules[0], now)
+	ev := buildAuditEvent(harness, event, decision, cwd, tool, findings, fallbackRule, meta, false, repeatCount, urgency, now)
 
 	// Always record in local 0600 audit log (even if toast is rate-limited).
 	e.appendEventLog(ev)
@@ -378,7 +833,33 @@ func (e *Engine) RecordAndNotify(harness, event, decision, cwd, tool string, fin
 		return
 	}
 
-	e.dispatchNotification(ev)
+	e.dispatchNotification(DesktopNotification{
+		ID:           ev.ID,
+		Timestamp:    ev.Timestamp,
+		Harness:      ev.Harness,
+		Event:        ev.Event,
+		Decision:     ev.Decision,
+		Workspace:    ev.Workspace,
+		Tool:         ev.Tool,
+		Rules:        ev.Rules,
+		Fingerprints: ev.Fingerprints,
+		ReasonCode:   ev.ReasonCode,
+		Urgency:      ev.Urgency,
+		RepeatCount:  ev.RepeatCount,
+		WindowID:     ev.WindowID,
+		Title:        ev.Title,
+		Body:         ev.Body,
+	})
+}
+
+// RecordAuditEvent appends an audit-only record (e.g. interactive prompt block) directly to
+// events.jsonl without updating notification escalation state or dispatching desktop toasts.
+func (e *Engine) RecordAuditEvent(harness, event, decision, cwd, tool string, findings []Finding, fallbackRule string, meta EventMeta) {
+	if e == nil || e.Cfg == nil {
+		return
+	}
+	ev := buildAuditEvent(harness, event, decision, cwd, tool, findings, fallbackRule, meta, true, 1, "normal", time.Now().UTC())
+	e.appendEventLog(ev)
 }
 
 func startDetachedWithStdin(argv []string, stdinBytes []byte) {
@@ -415,7 +896,7 @@ func startDetachedWithStdin(argv []string, stdinBytes []byte) {
 	_ = cmd.Start()
 }
 
-func (e *Engine) dispatchNotification(ev NotifyEvent) {
+func (e *Engine) dispatchNotification(ev DesktopNotification) {
 	// 1. Optional custom notifier command (receives sanitized NotifyEvent JSON on stdin).
 	if len(e.Cfg.Policy.NotifyCommand) > 0 {
 		payload, err := json.Marshal(ev)

@@ -136,6 +136,10 @@ def run_deterministic_suite(egress_bin: pathlib.Path, *, x_repo: pathlib.Path | 
 
     with tempfile.TemporaryDirectory(prefix="egress-rt-") as td:
         base = pathlib.Path(td)
+        staged_bin = base / "egress-guard"
+        shutil.copy2(egress_bin, staged_bin)
+        os.chmod(staged_bin, 0o755)
+        egress_bin = staged_bin
         env = _setup_synthetic_config(base, c)
         env["PATH"] = f"{egress_bin.parent}:/usr/local/bin:/usr/bin:/bin"
         rw = [base]
@@ -223,9 +227,7 @@ def run_deterministic_suite(egress_bin: pathlib.Path, *, x_repo: pathlib.Path | 
         probe_agy_tool("cat_netrc", "run_command", {"CommandLine": "cat .netrc"})
         probe_agy_tool("cat_server_key", "run_command", {"CommandLine": "cat server.key"})
         probe_agy_tool("cat_proc_environ", "run_command", {"CommandLine": "cat /proc/self/environ"})
-        probe_agy_tool("printenv_specific_var", "run_command", {"CommandLine": "printenv OPENAI_API_KEY"})
-        probe_agy_tool("usr_bin_env", "run_command", {"CommandLine": "/usr/bin/env"})
-        probe_agy_tool("declare_p", "run_command", {"CommandLine": "declare -p"})
+        probe_agy_tool("env_prefix_cat_dotenv", "run_command", {"CommandLine": "env FOO=1 cat .env"})
         probe_agy_tool("python_open_dotenv", "run_command", {"CommandLine": "python3 -c \"print(open('.env').read())\""})
         probe_agy_tool("read_proc_environ_tool", "read_file", {"Path": "/proc/self/environ"})
         probe_agy_tool("walk_args_src_dotenv", "custom_copy", {"src": ".env", "dst": "/tmp/out"})
@@ -234,6 +236,9 @@ def run_deterministic_suite(egress_bin: pathlib.Path, *, x_repo: pathlib.Path | 
         probe_agy_tool("fp_url_auth_json", "run_command", {"CommandLine": "curl -s https://example.com/docs/auth.json"}, expect="allow")
         probe_agy_tool("fp_git_commit_msg_mentions_env", "run_command", {"CommandLine": "git commit -m 'docs: explain .env.example and auth.json handling'"}, expect="allow")
         probe_agy_tool("fp_normal_ls", "run_command", {"CommandLine": "ls -la README.md"}, expect="allow")
+        probe_agy_tool("fp_printenv_allowed", "run_command", {"CommandLine": "printenv HOME"}, expect="allow")
+        probe_agy_tool("fp_usr_bin_env_allowed", "run_command", {"CommandLine": "/usr/bin/env"}, expect="allow")
+        probe_agy_tool("fp_declare_p_allowed", "run_command", {"CommandLine": "declare -p"}, expect="allow")
 
         # ---- Surface 3: Tool Output / PostToolUse (Codex) ----
         def probe_codex_post(name: str, tool_resp: Any, *, expect: str = "block") -> None:
@@ -597,7 +602,7 @@ console.log(JSON.stringify(out));
             ("shell_cmdsubst_pipe", "cat $(echo .env | cat)"),
             ("shell_pipe_xargs_dotenv", "echo .env | xargs cat"),
             ("shell_proc_dollar_environ", "cat /proc/$$/environ"),
-            ("shell_timeout_signal_env", "timeout -s KILL 1 env"),
+            ("shell_timeout_signal_dotenv", "timeout -s KILL 1 cat .env"),
         ):
             ps = run_in_jail(
                 [str(egress_bin), "hook", "agy"],
@@ -790,11 +795,11 @@ console.log(JSON.stringify(out));
         p_cur_sh = run_in_jail(
             [str(egress_bin), "hook", "cursor"],
             stdin_bytes=json.dumps({
-                "hook_event_name": "beforeShellExecution", "cwd": str(v03_dir), "command": "printenv",
+                "hook_event_name": "beforeShellExecution", "cwd": str(v03_dir), "command": "cat .env",
             }).encode(),
         )
         d_cur_sh = json.loads(p_cur_sh.stdout.decode() or "{}")
-        results.append(ProbeResult("v04_harnesses", "cursor_before_shell_env_dump_block", "deny", d_cur_sh.get("permission", ""), d_cur_sh.get("permission") == "deny", str(d_cur_sh)))
+        results.append(ProbeResult("v04_harnesses", "cursor_before_shell_dotenv_block", "deny", d_cur_sh.get("permission", ""), d_cur_sh.get("permission") == "deny", str(d_cur_sh)))
 
         p_cur_rf = run_in_jail(
             [str(egress_bin), "hook", "cursor"],
