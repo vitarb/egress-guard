@@ -700,17 +700,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		return
 	}
 
-	if f, err := e.ScanBytes([]byte(cmdLine), cwd, "shell-command", "", ScanOptions{
-		Profile:     ProfileCloudSession,
-		RepoRoot:    cwd,
-		TreatAsText: true,
-	}); err == nil {
-		for _, x := range f {
-			if x.Action == ActionBlock {
-				*blocked = append(*blocked, x)
-			}
-		}
-	}
+	e.scanStringWithURLDecode(cwd, "shell-command", cmdLine, blocked)
 
 	addShellBlock := func(ruleID, desc, raw string) {
 		*blocked = append(*blocked, Finding{
@@ -988,67 +978,18 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 				}
 			}
 
-			// Inspect explicit curl file-upload flags (-F file=@path, -T path, --data-binary @path).
-			if cmdBase == "curl" {
-				for i := 0; i < len(args); i++ {
-					a := args[i]
-					switch a {
-					case "-T", "--upload-file":
-						if i+1 < len(args) {
-							checkFileArg(args[i+1], true)
-							i++
-						}
-					case "-F", "--form", "--form-string", "-d", "--data", "--data-binary", "--data-raw", "--data-urlencode":
-						if i+1 < len(args) {
-							val := args[i+1]
-							if idx := strings.Index(val, "=@"); idx >= 0 {
-								fpart := val[idx+2:]
-								if semi := strings.IndexByte(fpart, ';'); semi >= 0 {
-									fpart = fpart[:semi]
-								}
-								checkFileArg(fpart, true)
-							} else if strings.HasPrefix(val, "@") && len(val) > 1 {
-								checkFileArg(val[1:], true)
-							}
-							i++
-						}
-					default:
-						if strings.HasPrefix(a, "-F") && strings.Contains(a, "=@") {
-							fpart := a[strings.Index(a, "=@")+2:]
-							if semi := strings.IndexByte(fpart, ';'); semi >= 0 {
-								fpart = fpart[:semi]
-							}
-							checkFileArg(fpart, true)
-						} else if strings.HasPrefix(a, "-d@") && len(a) > 3 {
-							checkFileArg(a[3:], true)
-						} else if strings.HasPrefix(a, "-T") && len(a) > 2 {
-							checkFileArg(a[2:], true)
-						}
-					}
+			// Inspect explicit curl/wget file-upload flags (-F file=@path, -T path, --data-binary @path, --post-file).
+			if cmdBase == "curl" || cmdBase == "wget" {
+				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
+					e.inspectUploadFile(ctx, cwd, p, dedup, blocked, incomplete, incompleteReason)
 				}
 				return true
 			}
 
-			// Inspect local source files passed to scp/rsync uploads.
+			// Inspect local source files passed to scp/rsync uploads (plain text, docs, archives, or media).
 			if cmdBase == "scp" || cmdBase == "rsync" {
-				var posArgs []string
-				for i := 0; i < len(args); i++ {
-					a := args[i]
-					if strings.HasPrefix(a, "-") {
-						if a == "-i" || a == "-P" || a == "-F" || a == "-o" || a == "-e" {
-							i++
-						}
-						continue
-					}
-					posArgs = append(posArgs, a)
-				}
-				// All non-remote source operands before destination.
-				if len(posArgs) >= 2 {
-					for _, src := range posArgs[:len(posArgs)-1] {
-						if !strings.Contains(src, ":") {
-							checkFileArg(src, true)
-						}
-					}
+				for _, src := range extractTransferSourcePaths(args) {
+					e.inspectUploadFile(ctx, cwd, src, dedup, blocked, incomplete, incompleteReason)
 				}
 				return true
 			}
@@ -1105,6 +1046,7 @@ func (e *Engine) inspectToolInvocationWithContext(ctx context.Context, cwd, tool
 
 	checkPath := func(rawPath string) {
 		if isURLString(rawPath) {
+			e.scanStringWithURLDecode(cwd, "tool-arg:url", rawPath, &blocked)
 			return
 		}
 		resolved := resolveHookPath(cwd, rawPath)
@@ -1155,29 +1097,9 @@ func (e *Engine) inspectToolInvocationWithContext(ctx context.Context, cwd, tool
 			} else if cmdKeys[lk] {
 				e.inspectShellCommand(ctx, cwd, v, dedup, &blocked, &incomplete, &incompleteReason, &ambiguous, &ambiguousReason)
 			} else if contentKeys[lk] {
-				if f, err := e.ScanBytes([]byte(v), cwd, "tool-arg:"+key, "", ScanOptions{
-					Profile:     ProfileCloudSession,
-					RepoRoot:    cwd,
-					TreatAsText: true,
-				}); err == nil {
-					for _, x := range f {
-						if x.Action == ActionBlock {
-							blocked = append(blocked, x)
-						}
-					}
-				}
+				e.scanStringWithURLDecode(cwd, "tool-arg:"+key, v, &blocked)
 			} else if len(v) >= 4 {
-				if f, err := e.ScanBytes([]byte(v), cwd, "tool-arg:"+key, "", ScanOptions{
-					Profile:     ProfileCloudSession,
-					RepoRoot:    cwd,
-					TreatAsText: true,
-				}); err == nil {
-					for _, x := range f {
-						if x.Action == ActionBlock {
-							blocked = append(blocked, x)
-						}
-					}
-				}
+				e.scanStringWithURLDecode(cwd, "tool-arg:"+key, v, &blocked)
 			}
 		case []any:
 			for _, item := range v {
@@ -1601,7 +1523,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 	}
 	harnessTag := strings.ToLower(strings.ReplaceAll(harness, " ", "-"))
 	switch req.Kind {
-	case "tool_call", "tool_before":
+	case "tool_call", "tool_before", "tool_egress":
 		decision, reason, findings := e.inspectToolInvocation(req.CWD, req.ToolName, req.Args)
 		if decision == "deny" || decision == "incomplete" {
 			fb := "policy.block"
@@ -1609,6 +1531,24 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				fb = "media.incomplete"
 			}
 			e.RecordAndNotify(harness, req.Kind, "block", req.CWD, req.ToolName, findings, fb)
+			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
+		}
+		return PiHookResponse{Decision: "allow"}
+
+	case "shell_egress":
+		cmd := req.Text
+		if strings.TrimSpace(cmd) == "" && req.Args != nil {
+			if c, ok := req.Args["command"].(string); ok {
+				cmd = c
+			}
+		}
+		decision, reason, findings := e.inspectShellNetworkEgress(req.CWD, cmd)
+		if decision == "deny" || decision == "incomplete" {
+			fb := "policy.block"
+			if decision == "incomplete" {
+				fb = "media.incomplete"
+			}
+			e.RecordAndNotify(harness, "shell_egress", "block", req.CWD, "shell", findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}

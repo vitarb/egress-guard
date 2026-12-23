@@ -1,21 +1,24 @@
 /**
  * egress-guard OpenCode v2.6+ server plugin.
  *
- * Protects cloud model sessions (including cloud subagents spawned inside a
- * local-default OpenCode workspace) against accidental disclosure of credentials,
- * protected files, sensitive documents/images, and operator-configured PII across:
- *   - session.prompt       (user prompt text + attached files before staging)
- *   - tool.execute.before  (protected paths, shell AST, PDF/archive/image pre-read)
- *   - tool.execute.after   (redacts leaked secrets in completed outputs & error messages)
- *   - shell.create.before  (direct shell invocations when cloud sessions are active)
- *   - session.http.request (final defensive sweep over outbound non-loopback HTTP bodies)
+ * Enforces two distinct egress boundaries:
+ *   1. Cloud LLM sessions & cloud subagents (full protection):
+ *      - session.prompt       (user prompt text + attached files before staging)
+ *      - tool.execute.before  (protected paths, shell AST, PDF/archive/image pre-read)
+ *      - tool.execute.after   (redacts leaked secrets in completed outputs & error messages)
+ *      - shell.create.before  (full cloud shell protection)
+ *      - session.http.request (final defensive sweep over outbound non-loopback HTTP bodies)
+ *   2. Local loopback LLM sessions (zero friction on local work, strict external-egress guard):
+ *      - Prompts, local file reads, local edits, and local shell commands bypass gating.
+ *      - External-egress tools STAY GUARDED even on local models: `websearch`, `webfetch`
+ *        (non-loopback URLs), cloud `subagent` delegation (e.g., gemini/openai), remote
+ *        non-loopback MCP servers, and outbound network shell commands (`curl`/`wget`/`scp`/
+ *        `rsync`/`gh`/`nc`, piped uploads, inline HTTP exfil).
  *
- * Local model behavior:
- *   - Verified loopback providers (127.0.0.1 / localhost / [::1]) in opencode.json and
- *     loopback outbound URLs bypass cloud gating automatically for zero local friction.
- *   - Set EGRESS_GUARD_FORCE_CLOUD=1 to enforce gating even on loopback endpoints (testing).
- *   - Set EGRESS_GUARD_DISABLED=1 to disable hooks for one OpenCode session.
- *   - Cloud scanner/transport failures fail CLOSED unless EGRESS_GUARD_FAIL_OPEN=1.
+ * Controls:
+ *   - EGRESS_GUARD_FORCE_CLOUD=1  enforce full cloud gating on loopback endpoints (testing)
+ *   - EGRESS_GUARD_DISABLED=1     disable all hooks for one OpenCode session
+ *   - EGRESS_GUARD_FAIL_OPEN=1    emergency override on scanner/transport errors only
  */
 
 import { spawnSync } from "node:child_process";
@@ -28,7 +31,14 @@ import { Plugin } from "@opencode/plugin";
 
 interface GuardReq {
   harness: "opencode";
-  kind: "prompt" | "tool_before" | "tool_after" | "shell_before" | "http_request";
+  kind:
+    | "prompt"
+    | "tool_before"
+    | "tool_after"
+    | "shell_before"
+    | "http_request"
+    | "tool_egress"
+    | "shell_egress";
   cwd?: string;
   tool_name?: string;
   args?: Record<string, unknown>;
@@ -43,11 +53,17 @@ interface GuardResp {
 
 interface OpenCodeLocalConfig {
   localProviders: Map<string, string>;
+  agentModels: Map<string, string>;
+  remoteMCPServers: Set<string>;
   defaultProviderID: string;
   defaultIsLocal: boolean;
 }
 
-const LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
+const LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$|\?)/i;
+const SHELL_TOOLS = new Set(["shell", "bash", "sh", "terminal", "run_command", "run_shell_command"]);
+const FETCH_TOOLS = new Set(["webfetch", "web_fetch", "fetch_url", "read_url", "fetch"]);
+const NETWORK_TOOL_RE =
+  /(?:^|[._:/-])(?:web_?search|web_?fetch|search_?web|exa|tavily|brave_?search|perplexity|google_?search|kagi|bing_?search|http_?(?:get|post|put|patch|delete|request)|curl|send_?email|slack|discord|telegram|webhook)(?:$|[._:/-])/i;
 
 export function isLoopbackURL(raw: unknown): boolean {
   if (typeof raw !== "string") return false;
@@ -89,12 +105,21 @@ function resolveOpenCodeConfigPath(): string {
   return path.join(xdg, "opencode", "opencode.json");
 }
 
+function providerFromModelSpec(spec: unknown): string {
+  if (typeof spec !== "string") return "";
+  const idx = spec.indexOf("/");
+  if (idx <= 0) return "";
+  return spec.slice(0, idx).trim();
+}
+
 export function loadLocalOpenCodeConfig(configPath = resolveOpenCodeConfigPath()): OpenCodeLocalConfig {
   const localProviders = new Map<string, string>();
+  const agentModels = new Map<string, string>();
+  const remoteMCPServers = new Set<string>();
   let defaultProviderID = "";
   try {
     if (!fs.existsSync(configPath)) {
-      return { localProviders, defaultProviderID, defaultIsLocal: false };
+      return { localProviders, agentModels, remoteMCPServers, defaultProviderID, defaultIsLocal: false };
     }
     const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
     const providers = raw?.providers;
@@ -111,17 +136,89 @@ export function loadLocalOpenCodeConfig(configPath = resolveOpenCodeConfigPath()
         }
       }
     }
-    if (typeof raw?.model === "string" && raw.model.includes("/")) {
-      defaultProviderID = raw.model.split("/")[0].trim();
+    const agents = raw?.agents;
+    if (agents && typeof agents === "object") {
+      for (const [agentName, acfg] of Object.entries<any>(agents)) {
+        if (typeof acfg?.model === "string" && acfg.model.trim()) {
+          agentModels.set(agentName.toLowerCase(), acfg.model.trim());
+        }
+      }
     }
+    const mcpServers = raw?.mcp?.servers ?? raw?.mcp;
+    if (mcpServers && typeof mcpServers === "object") {
+      for (const [srvName, scfg] of Object.entries<any>(mcpServers)) {
+        if (!scfg || typeof scfg !== "object") continue;
+        const url = typeof scfg.url === "string" ? scfg.url.trim() : "";
+        if (scfg.type === "remote" && url && !isLoopbackURL(url)) {
+          remoteMCPServers.add(srvName.toLowerCase());
+        }
+      }
+    }
+    defaultProviderID = providerFromModelSpec(raw?.model);
   } catch {
     // Fail closed (treat as cloud) if opencode.json cannot be parsed.
   }
   return {
     localProviders,
+    agentModels,
+    remoteMCPServers,
     defaultProviderID,
     defaultIsLocal: defaultProviderID !== "" && localProviders.has(defaultProviderID),
   };
+}
+
+export function classifyLocalToolEgress(
+  toolName: string,
+  input: Record<string, unknown>,
+  cfg: OpenCodeLocalConfig,
+  sessionIsLocal: Map<string, boolean>,
+): "none" | "tool_egress" | "shell_egress" {
+  const t = toolName.trim().toLowerCase();
+  if (!t) return "none";
+
+  if (SHELL_TOOLS.has(t)) {
+    return "shell_egress";
+  }
+
+  if (FETCH_TOOLS.has(t)) {
+    const rawUrl = typeof input.url === "string" ? input.url : typeof input.uri === "string" ? input.uri : "";
+    if (rawUrl && isLoopbackURL(rawUrl)) {
+      return "none";
+    }
+    return "tool_egress";
+  }
+
+  if (t === "subagent" || t === "task") {
+    const explicitModel = providerFromModelSpec(input.model);
+    if (explicitModel) {
+      return cfg.localProviders.has(explicitModel) ? "none" : "tool_egress";
+    }
+    const agentName = typeof input.agent === "string" ? input.agent.trim().toLowerCase() : "";
+    if (agentName && cfg.agentModels.has(agentName)) {
+      const agentProvider = providerFromModelSpec(cfg.agentModels.get(agentName));
+      if (agentProvider && !cfg.localProviders.has(agentProvider)) {
+        return "tool_egress";
+      }
+      return "none";
+    }
+    const targetSid = typeof input.sessionID === "string" ? input.sessionID : "";
+    if (targetSid && sessionIsLocal.get(targetSid) === false) {
+      return "tool_egress";
+    }
+    return "none";
+  }
+
+  if (NETWORK_TOOL_RE.test(t)) {
+    return "tool_egress";
+  }
+
+  for (const srv of cfg.remoteMCPServers) {
+    if (t === srv || t.startsWith(srv + "_") || t.startsWith(srv + ":") || t.startsWith(srv + ".") || t.startsWith(srv + "/")) {
+      return "tool_egress";
+    }
+  }
+
+  return "none";
 }
 
 function queryGuardCLI(req: GuardReq): GuardResp {
@@ -332,7 +429,7 @@ export default Plugin.define({
       recordSessionLocality(event?.sessionID, local);
     });
 
-    // 2. Inspect user prompts and attached files before staging.
+    // 2. Inspect user prompts and attached files before staging (cloud sessions only).
     const regPrompt = await ctx.session.hook("prompt", async (event: any) => {
       if (isDisabled()) return;
       if (await resolveSessionIsLocal(event?.sessionID)) return;
@@ -352,16 +449,40 @@ export default Plugin.define({
       }
     });
 
-    // 3. Inspect tool calls (file paths, shell AST, PDF/archive/image pre-read, written secrets).
+    // 3. Inspect tool calls: full checks on cloud sessions; always-on network/cloud-egress
+    //    checks (websearch, webfetch, cloud subagents, remote MCP, outbound network shell) on local sessions.
     const regToolBefore = await ctx.tool.hook("execute.before", async (event: any) => {
       if (isDisabled()) return;
-      if (await resolveSessionIsLocal(event?.sessionID)) return;
+      const toolName = String(event?.tool || "");
+      const input = (event?.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
+      const local = await resolveSessionIsLocal(event?.sessionID);
+
+      if (local) {
+        const egressKind = classifyLocalToolEgress(toolName, input, cfg, sessionIsLocal);
+        if (egressKind === "none") return;
+        const resp = await queryGuard({
+          harness: "opencode",
+          kind: egressKind,
+          cwd: workdir,
+          tool_name: toolName,
+          args: input,
+          text:
+            egressKind === "shell_egress"
+              ? String(input.command ?? input.cmd ?? input.command_line ?? "")
+              : undefined,
+        });
+        if (resp.decision === "block" || resp.decision === "sanitize") {
+          throw new Error(resp.reason || "Blocked by egress-guard");
+        }
+        return;
+      }
+
       const resp = await queryGuard({
         harness: "opencode",
         kind: "tool_before",
         cwd: workdir,
-        tool_name: String(event?.tool || ""),
-        args: (event?.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>,
+        tool_name: toolName,
+        args: input,
       });
       if (resp.decision === "block" || resp.decision === "sanitize") {
         throw new Error(resp.reason || "Blocked by egress-guard");
@@ -424,15 +545,16 @@ export default Plugin.define({
       }
     });
 
-    // 5. Inspect direct shell creation when cloud sessions are active or default model is cloud.
+    // 5. Inspect shell creation: full checks when cloud sessions are active; outbound network
+    //    egress checks even when running purely on local loopback models.
     const regShellBefore = await ctx.shell.hook("create.before", async (event: any) => {
       if (isDisabled()) return;
-      if (!isForceCloud() && activeCloudSessions.size === 0 && cfg.defaultIsLocal) return;
       const cmd = typeof event?.command === "string" ? event.command : "";
       if (!cmd.trim()) return;
+      const cloudActive = isForceCloud() || activeCloudSessions.size > 0 || !cfg.defaultIsLocal;
       const resp = await queryGuard({
         harness: "opencode",
-        kind: "shell_before",
+        kind: cloudActive ? "shell_before" : "shell_egress",
         cwd: typeof event?.cwd === "string" && event.cwd ? event.cwd : workdir,
         text: cmd,
       });

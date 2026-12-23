@@ -38,8 +38,8 @@ egress-guard doctor-check
 | **Antigravity** | `PreToolUse`, `PreInvocation` | POSIX shell AST, PDF/archive/image pre-read & `curl` upload guard, two-layer session quarantine |
 | **Claude Code** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks, tool/document/image denials, post-tool halt + session quarantine |
 | **Codex** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks before rollout, shell/file/image denials, tool-output redaction |
-| **OpenCode (v2.6+)** | Native `Plugin.define` (`integrations/opencode/`) | Prompt + attachment blocks, tool/shell denials, in-place output/error redaction, outbound `http.request` sweep; loopback local models bypass automatically |
-| **Pi** | 6 lifecycle hooks + optional `serve-uds` | Full outbound payload scrubbing; managed local loopback models bypass automatically |
+| **OpenCode (v2.6+)** | Native `Plugin.define` (`integrations/opencode/`) | Cloud sessions: full prompt/attachment/tool/output/HTTP guard. Local loopback models: zero friction on local reads/shell, **always** guards `websearch`, `webfetch`, cloud `subagent`, remote MCPs, and outbound network shell commands |
+| **Pi** | 6 lifecycle hooks + optional `serve-uds` | Cloud sessions: full outbound payload scrubbing. Local loopback models: zero friction locally, **always** guards `websearch`/`webfetch` and outbound network shell commands |
 | **Gemini CLI** | `BeforeAgent`, `BeforeTool`, `AfterTool` | Strict-JSON prompt blocks, shell/file/image denials, post-tool halt |
 | **Cursor** | `beforeSubmitPrompt`, `beforeShellExecution`, `beforeReadFile`, `beforeMCPExecution`, `preToolUse`, `postToolUse` | Prompt/attachment blocks, shell/file/MCP denials, post-tool halt |
 | **Windsurf Cascade** | `pre_user_prompt`, `pre_read_code`, `pre_write_code`, `pre_run_command`, `pre_mcp_tool_use` | Exit-code-2 hard blocks with stderr explanations, safe secret-removal edits, observational post-hook alerts |
@@ -160,14 +160,14 @@ Register the plugin directory in `~/.config/opencode/opencode.json`:
 }
 ```
 
-Verified loopback providers (`127.0.0.1` / `localhost` / `[::1]`) bypass cloud gating automatically while cloud sessions and cloud subagents enforce prompt, tool, shell, output-redaction, and outbound `http.request` checks (fail-closed on scanner/transport errors; `EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
+Verified loopback providers (`127.0.0.1` / `localhost` / `[::1]`) bypass LLM-facing checks (`prompt`, local `read`, local `shell`, loopback `http.request`) while **always guarding external-egress tools** (`websearch`, non-loopback `webfetch`, cloud `subagent` delegation, remote non-loopback MCP servers, and outbound `curl`/`wget`/`scp`/`rsync`/`gh`/`nc` shell commands). Cloud sessions and cloud subagents enforce full prompt, tool, shell, output-redaction, and outbound `http.request` checks (fail-closed on scanner/transport errors; `EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
 
 </details>
 
 <details>
 <summary><strong>Pi</strong> (<code>~/.pi/agent/extensions/egress-guard.ts</code>)</summary>
 
-Symlink `integrations/pi/egress-guard.ts` into `~/.pi/agent/extensions/`. Managed local loopback endpoints in `~/.pi/agent/models.json` bypass cloud gating automatically; cloud sessions fail closed on scanner/transport errors (`EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
+Symlink `integrations/pi/egress-guard.ts` into `~/.pi/agent/extensions/`. Managed local loopback endpoints in `~/.pi/agent/models.json` bypass LLM-facing checks locally while still gating external-egress tools (`websearch`, `webfetch`, and outbound network shell commands); cloud sessions fail closed on scanner/transport errors (`EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
 
 </details>
 

@@ -28,11 +28,30 @@ import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 
 interface PiGuardReq {
-  kind: "input" | "tool_call" | "user_bash" | "tool_result" | "context" | "request";
+  kind: "input" | "tool_call" | "user_bash" | "tool_result" | "context" | "request" | "tool_egress" | "shell_egress";
   cwd?: string;
   tool_name?: string;
   args?: Record<string, unknown>;
   text?: string;
+}
+
+const PI_LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$|\?)/i;
+const PI_SHELL_TOOLS = new Set(["bash", "shell", "sh", "terminal", "run_command", "run_shell_command"]);
+const PI_FETCH_TOOLS = new Set(["webfetch", "web_fetch", "fetch_url", "read_url", "fetch"]);
+const PI_NETWORK_TOOL_RE =
+  /(?:^|[._:/-])(?:web_?search|web_?fetch|search_?web|exa|tavily|brave_?search|perplexity|google_?search|kagi|bing_?search|http_?(?:get|post|put|patch|delete|request)|curl|send_?email|slack|discord|telegram|webhook)(?:$|[._:/-])/i;
+
+function classifyLocalPiToolEgress(toolName: string, input: Record<string, unknown>): "none" | "tool_egress" | "shell_egress" {
+  const t = toolName.trim().toLowerCase();
+  if (!t) return "none";
+  if (PI_SHELL_TOOLS.has(t)) return "shell_egress";
+  if (PI_FETCH_TOOLS.has(t)) {
+    const rawUrl = typeof input.url === "string" ? input.url : typeof input.uri === "string" ? input.uri : "";
+    if (rawUrl && PI_LOOPBACK_RE.test(rawUrl.trim())) return "none";
+    return "tool_egress";
+  }
+  if (PI_NETWORK_TOOL_RE.test(t)) return "tool_egress";
+  return "none";
 }
 
 interface PiGuardResp {
@@ -278,14 +297,31 @@ export default function (pi: any) {
     return { action: "continue" };
   });
 
-  // 2. Tool call arguments (paths, shell commands, written secrets)
+  // 2. Tool call arguments (full checks on cloud models; outbound network/search/fetch checks even on local models)
   pi.on("tool_call", async (event: any, ctx: any) => {
-    if (!shouldGuard(ctx)) return undefined;
+    if (process.env.EGRESS_GUARD_DISABLED === "1") return undefined;
+    const toolName = String(event?.toolName || "");
+    const input = (event?.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>;
+    if (!shouldGuard(ctx)) {
+      const egressKind = classifyLocalPiToolEgress(toolName, input);
+      if (egressKind === "none") return undefined;
+      const resp = await queryGuard({
+        kind: egressKind,
+        cwd: ctx?.cwd,
+        tool_name: toolName,
+        args: input,
+        text: egressKind === "shell_egress" ? String(input.command ?? input.cmd ?? "") : undefined,
+      });
+      if (resp.decision === "block" || resp.decision === "sanitize") {
+        return { block: true, reason: resp.reason || "Blocked by egress-guard" };
+      }
+      return undefined;
+    }
     const resp = await queryGuard({
       kind: "tool_call",
       cwd: ctx?.cwd,
-      tool_name: String(event?.toolName || ""),
-      args: (event?.input && typeof event.input === "object" ? event.input : {}) as Record<string, unknown>,
+      tool_name: toolName,
+      args: input,
     });
     if (resp.decision === "block" || resp.decision === "sanitize") {
       return { block: true, reason: resp.reason || "Blocked by egress-guard" };
@@ -293,17 +329,18 @@ export default function (pi: any) {
     return undefined;
   });
 
-  // 3. Interactive `!` user bash commands
+  // 3. Interactive `!` user bash commands (full checks on cloud models; outbound network egress checks even on local models)
   pi.on("user_bash", async (event: any, ctx: any) => {
-    if (!shouldGuard(ctx)) return undefined;
+    if (process.env.EGRESS_GUARD_DISABLED === "1") return undefined;
     const cmd = typeof event?.command === "string" ? event.command : "";
     if (!cmd.trim()) return undefined;
-    const resp = await queryGuard({ kind: "user_bash", cwd: ctx?.cwd, text: cmd });
+    const kind = shouldGuard(ctx) ? "user_bash" : "shell_egress";
+    const resp = await queryGuard({ kind, cwd: ctx?.cwd, text: cmd });
     if (resp.decision === "block" || resp.decision === "sanitize") {
       ctx?.ui?.notify?.(resp.reason || "Blocked by egress-guard", "error");
       return {
         result: {
-          output: `[egress-guard] ${resp.reason || "Blocked sensitive shell command in cloud session."}`,
+          output: `[egress-guard] ${resp.reason || "Blocked sensitive shell command."}`,
           exitCode: 10,
           cancelled: true,
           truncated: false,
