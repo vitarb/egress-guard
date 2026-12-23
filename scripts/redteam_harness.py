@@ -1068,6 +1068,51 @@ console.log(JSON.stringify(out));
             except Exception as exc:
                 results.append(ProbeResult("v04_harnesses", "opencode_ts_runtime", "pass", "error", False, f"{exc}: {p_oc_ts.stderr.decode()[:200]}"))
 
+        # 9f. Portable Linux tray applet (--self-test & ok -> locked -> alert -> unlock state machine)
+        tray_script = REPO_ROOT / "integrations/tray/egress-guard-tray.py"
+        if tray_script.is_file():
+            tray_cache = v03_dir / "tray_cache"
+            tray_cache.mkdir(exist_ok=True)
+            t_env = {"EGRESS_GUARD_CACHE_DIR": str(tray_cache), "EGRESS_GUARD_BIN": str(egress_bin)}
+
+            p_t_clean = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
+            d_clean = json.loads(p_t_clean.stdout.decode() or "{}")
+            results.append(ProbeResult("v04_harnesses", "tray_state_clean_ok", "ok", d_clean.get("state", ""), d_clean.get("state") == "ok", str(d_clean.get("summary", ""))))
+
+            # Taint a session via opencode hook -> state must become "locked" (no block alert yet)
+            run_in_jail(
+                [str(egress_bin), "hook", "opencode"],
+                stdin_bytes=json.dumps({
+                    "session_id": "tray-ses-1", "kind": "taint_check", "cwd": str(v03_dir),
+                    "tool_name": "read", "text": f"Credit card: {fake_visa}",
+                }).encode(),
+                extra_env=t_env,
+            )
+            p_t_lock = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
+            d_lock = json.loads(p_t_lock.stdout.decode() or "{}")
+            ok_lock = d_lock.get("state") == "locked" and d_lock.get("grounded_count") == 1 and fake_visa not in p_t_lock.stdout.decode()
+            results.append(ProbeResult("v04_harnesses", "tray_state_tainted_locked", "locked", d_lock.get("state", ""), ok_lock, str(d_lock.get("summary", ""))))
+
+            # Trigger an outbound block in that session -> state must become "alert"
+            run_in_jail(
+                [str(egress_bin), "hook", "opencode"],
+                stdin_bytes=json.dumps({
+                    "session_id": "tray-ses-1", "kind": "tool_egress", "cwd": str(v03_dir),
+                    "tool_name": "websearch", "args": {"query": "obfuscated"},
+                }).encode(),
+                extra_env=t_env,
+            )
+            p_t_alert = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
+            d_alert = json.loads(p_t_alert.stdout.decode() or "{}")
+            results.append(ProbeResult("v04_harnesses", "tray_state_recent_block_alert", "alert", d_alert.get("state", ""), d_alert.get("state") == "alert", str(d_alert.get("summary", ""))))
+
+            # Unlock + clear events -> returns to "ok"
+            run_in_jail([str(egress_bin), "unlock", "tray-ses-1"], extra_env=t_env)
+            run_in_jail([str(egress_bin), "events", "--clear"], extra_env=t_env)
+            p_t_reset = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
+            d_reset = json.loads(p_t_reset.stdout.decode() or "{}")
+            results.append(ProbeResult("v04_harnesses", "tray_state_unlock_returns_ok", "ok", d_reset.get("state", ""), d_reset.get("state") == "ok", str(d_reset.get("summary", ""))))
+
     return results
 
 

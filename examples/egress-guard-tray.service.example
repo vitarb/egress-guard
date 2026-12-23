@@ -1,0 +1,13 @@
+[Unit]
+Description=egress-guard Linux system tray applet
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /path/to/egress-guard/integrations/tray/egress-guard-tray.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

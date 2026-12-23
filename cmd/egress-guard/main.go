@@ -28,7 +28,7 @@ Usage:
   egress-guard hook <agy|claude|codex|pi|opencode|gemini|cursor|windsurf>
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
-  egress-guard unlock [--list | --all | <session-id>]
+  egress-guard unlock [--list | --json | --all | <session-id>]
   egress-guard events [-n N] [--json] [--clear]
   egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
@@ -364,6 +364,7 @@ func cmdAllow(args []string) int {
 func cmdUnlock(args []string) int {
 	fs := flag.NewFlagSet("unlock", flag.ContinueOnError)
 	list := fs.Bool("list", false, "List all quarantined and egress-grounded sessions (default when no session ID is given)")
+	asJSON := fs.Bool("json", false, "Emit locked sessions as a JSON array")
 	all := fs.Bool("all", false, "Unlock all quarantined and egress-grounded sessions")
 	if err := fs.Parse(args); err != nil {
 		return egress.ExitIncomplete
@@ -376,11 +377,20 @@ func cmdUnlock(args []string) int {
 	eng := egress.NewEngine(cfg)
 
 	rem := fs.Args()
-	if *list || (!*all && len(rem) == 0) {
+	if *list || *asJSON || (!*all && len(rem) == 0) {
 		recs, lerr := eng.ListLockedSessions()
 		if lerr != nil {
 			fmt.Fprintf(os.Stderr, "[egress-guard] list locked sessions failed: %v\n", lerr)
 			return egress.ExitIncomplete
+		}
+		if *asJSON {
+			if recs == nil {
+				recs = []egress.LockedSession{}
+			}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(recs)
+			return 0
 		}
 		if len(recs) == 0 {
 			fmt.Println("No locked sessions.")
