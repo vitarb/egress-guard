@@ -25,7 +25,7 @@ Usage:
   egress-guard git-hook pre-commit
   egress-guard git-hook commit-msg <msg-file>
   egress-guard git-hook pre-push [--profile PROFILE] [remote-name] [remote-url]
-  egress-guard hook <agy|claude|codex|pi>
+  egress-guard hook <agy|claude|codex|pi|opencode|gemini|cursor|windsurf>
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
   egress-guard unquarantine [--list | --all | <conversation-id>]
@@ -212,18 +212,22 @@ func cmdGitHook(args []string) int {
 
 func cmdHook(args []string) int {
 	if len(args) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: egress-guard hook <agy|claude|codex|pi>")
+		fmt.Fprintln(os.Stderr, "usage: egress-guard hook <agy|claude|codex|pi|opencode|gemini|cursor|windsurf>")
 		return egress.ExitIncomplete
 	}
 	raw, err := io.ReadAll(os.Stdin)
 	if err != nil {
-		fmt.Fprint(os.Stdout, "{}")
+		if args[0] != "windsurf" {
+			fmt.Fprint(os.Stdout, "{}")
+		}
 		return 0
 	}
 	cfg, err := egress.LoadConfig()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
-		fmt.Fprint(os.Stdout, "{}")
+		if args[0] != "windsurf" {
+			fmt.Fprint(os.Stdout, "{}")
+		}
 		return 0
 	}
 	eng := egress.NewEngine(cfg)
@@ -253,7 +257,7 @@ func cmdHook(args []string) int {
 		}
 		_, _ = os.Stdout.Write(out)
 		return 0
-	case "pi":
+	case "pi", "opencode":
 		var req egress.PiHookRequest
 		if err := json.Unmarshal(raw, &req); err != nil {
 			_ = json.NewEncoder(os.Stdout).Encode(egress.PiHookResponse{
@@ -263,9 +267,36 @@ func cmdHook(args []string) int {
 			})
 			return 0
 		}
-		resp := eng.HandlePiHook(req)
+		var resp egress.PiHookResponse
+		if args[0] == "opencode" {
+			resp = eng.HandleOpenCodeHook(req)
+		} else {
+			resp = eng.HandlePiHook(req)
+		}
 		_ = json.NewEncoder(os.Stdout).Encode(resp)
 		return 0
+	case "gemini":
+		out, err := eng.HandleGeminiHook(raw)
+		if err != nil || len(out) == 0 {
+			fmt.Fprint(os.Stdout, `{"decision":"allow"}`)
+			return 0
+		}
+		_, _ = os.Stdout.Write(out)
+		return 0
+	case "cursor":
+		out, err := eng.HandleCursorHook(raw)
+		if err != nil || len(out) == 0 {
+			fmt.Fprint(os.Stdout, `{"continue":true,"permission":"allow"}`)
+			return 0
+		}
+		_, _ = os.Stdout.Write(out)
+		return 0
+	case "windsurf":
+		code, msg := eng.HandleWindsurfHook(raw)
+		if msg != "" {
+			fmt.Fprintln(os.Stderr, msg)
+		}
+		return code
 	default:
 		fmt.Fprintf(os.Stderr, "unknown hook harness: %s\n", args[0])
 		return egress.ExitIncomplete
@@ -487,9 +518,17 @@ func cmdDoctorCheck() int {
 		}
 	}
 	if home != "" {
+		xdgCfg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
+		if xdgCfg == "" {
+			xdgCfg = filepath.Join(home, ".config")
+		}
 		checkWired("Antigravity", filepath.Join(home, ".gemini", "config", "hooks.json"), "egress-guard")
 		checkWired("Claude Code", filepath.Join(home, ".claude", "settings.json"), "egress-guard")
 		checkWired("Codex", filepath.Join(home, ".codex", "hooks.json"), "egress-guard")
+		checkWired("OpenCode", filepath.Join(xdgCfg, "opencode", "opencode.json"), "egress-guard")
+		checkWired("Gemini CLI", filepath.Join(home, ".gemini", "settings.json"), "egress-guard")
+		checkWired("Cursor", filepath.Join(home, ".cursor", "hooks.json"), "egress-guard")
+		checkWired("Windsurf", filepath.Join(home, ".codeium", "windsurf", "hooks.json"), "egress-guard")
 		if _, err := os.Stat(filepath.Join(home, ".pi", "agent", "extensions", "egress-guard.ts")); err == nil {
 			fmt.Printf("  %-14s wired (egress-guard.ts)\n", "Pi:")
 		} else {

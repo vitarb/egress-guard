@@ -379,7 +379,7 @@ func expandUserPath(p string) string {
 
 func isEditStyleTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "edit_file", "edit", "multi_edit", "multiedit", "replace_file_content", "multi_replace_file_content":
+	case "edit_file", "edit", "multi_edit", "multiedit", "replace", "replace_file_content", "multi_replace_file_content":
 		return true
 	}
 	return false
@@ -389,7 +389,7 @@ const hookInspectTimeout = 3500 * time.Millisecond
 
 func isReadStyleTool(toolName string) bool {
 	switch strings.ToLower(strings.TrimSpace(toolName)) {
-	case "read_file", "read", "view_file", "view_file_outline", "view_code_item", "get_file", "view_image":
+	case "read_file", "read", "readfile", "read_many_files", "read_text_file", "view_file", "view_file_outline", "view_code_item", "get_file", "view_image":
 		return true
 	}
 	return false
@@ -1100,7 +1100,7 @@ func (e *Engine) inspectToolInvocationWithContext(ctx context.Context, cwd, tool
 	// Old text being removed by an edit tool is skipped so agents can remediate/delete
 	// leaked secrets or false-positive literals instead of deadlocking on PreToolUse.
 	editRemovalKeys := map[string]bool{
-		"target": true, "old_string": true, "targetcontent": true, "target_content": true,
+		"target": true, "old_string": true, "oldstring": true, "targetcontent": true, "target_content": true,
 	}
 
 	checkPath := func(rawPath string) {
@@ -1131,14 +1131,14 @@ func (e *Engine) inspectToolInvocationWithContext(ctx context.Context, cwd, tool
 		"absolutepath": true, "filename": true, "file": true, "files": true,
 		"dir": true, "directory": true, "searchpath": true, "search_path": true,
 		"src": true, "dst": true, "source": true, "dest": true, "destination": true,
-		"uri": true, "glob": true, "cwd": true,
+		"uri": true, "glob": true, "cwd": true, "workdir": true,
 	}
 	cmdKeys := map[string]bool{
 		"commandline": true, "command_line": true, "command": true, "cmd": true, "script": true,
 	}
 	contentKeys := map[string]bool{
 		"content": true, "codecontent": true, "replacement": true, "target": true,
-		"new_string": true, "old_string": true,
+		"new_string": true, "old_string": true, "newstring": true, "oldstring": true,
 		"input": true, "patch": true, "text": true, "body": true, "prompt": true, "message": true,
 	}
 
@@ -1571,17 +1571,18 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 	}
 }
 
-// PiHookRequest is the generic JSON request sent by integrations/pi/egress-guard.ts
-// over either CLI stdin or ephemeral Unix domain socket (serve-uds).
+// PiHookRequest is the generic JSON request sent by plugin-based harness extensions
+// (Pi and OpenCode) over either CLI stdin or ephemeral Unix domain socket (serve-uds).
 type PiHookRequest struct {
-	Kind     string         `json:"kind"` // input | tool_call | user_bash | tool_result | context | request
+	Harness  string         `json:"harness,omitempty"` // optional ("pi" | "opencode") when sharing serve-uds
+	Kind     string         `json:"kind"`              // input/prompt | tool_call/tool_before | user_bash/shell_before | tool_result/tool_after | context | request/http_request
 	CWD      string         `json:"cwd,omitempty"`
 	ToolName string         `json:"tool_name,omitempty"`
 	Args     map[string]any `json:"args,omitempty"`
 	Text     string         `json:"text,omitempty"`
 }
 
-// PiHookResponse is the generic JSON response returned to integrations/pi/egress-guard.ts.
+// PiHookResponse is the generic JSON response returned to plugin-based extensions.
 type PiHookResponse struct {
 	Decision      string    `json:"decision"` // allow | block | sanitize | warn
 	Reason        string    `json:"reason,omitempty"`
@@ -1591,39 +1592,57 @@ type PiHookResponse struct {
 
 // HandlePiHook processes Pi extension checks cleanly without ever echoing raw secrets.
 func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
+	return e.handlePluginHook("Pi", req)
+}
+
+func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookResponse {
 	if isHookDisabled() {
 		return PiHookResponse{Decision: "allow"}
 	}
+	harnessTag := strings.ToLower(strings.ReplaceAll(harness, " ", "-"))
 	switch req.Kind {
-	case "tool_call":
+	case "tool_call", "tool_before":
 		decision, reason, findings := e.inspectToolInvocation(req.CWD, req.ToolName, req.Args)
 		if decision == "deny" || decision == "incomplete" {
 			fb := "policy.block"
 			if decision == "incomplete" {
 				fb = "media.incomplete"
 			}
-			e.RecordAndNotify("Pi", "tool_call", "block", req.CWD, req.ToolName, findings, fb)
+			e.RecordAndNotify(harness, req.Kind, "block", req.CWD, req.ToolName, findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}
 
-	case "user_bash":
-		decision, reason, findings := e.inspectToolInvocation(req.CWD, "bash", map[string]any{"command": req.Text})
+	case "user_bash", "shell_before":
+		cmd := req.Text
+		if strings.TrimSpace(cmd) == "" && req.Args != nil {
+			if c, ok := req.Args["command"].(string); ok {
+				cmd = c
+			}
+		}
+		decision, reason, findings := e.inspectToolInvocation(req.CWD, "bash", map[string]any{"command": cmd})
 		if decision == "deny" || decision == "incomplete" {
 			fb := "policy.block"
 			if decision == "incomplete" {
 				fb = "media.incomplete"
 			}
-			e.RecordAndNotify("Pi", "user_bash", "block", req.CWD, "bash", findings, fb)
+			e.RecordAndNotify(harness, req.Kind, "block", req.CWD, "bash", findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
 		}
 		return PiHookResponse{Decision: "allow"}
 
-	case "input", "context", "tool_result", "request":
+	case "input", "prompt", "context", "tool_result", "tool_after", "request", "http_request":
+		// Prompts with attached files (e.g., OpenCode prompt.files) also inspect file paths & containers/media.
+		if (req.Kind == "prompt" || req.Kind == "input") && len(req.Args) > 0 {
+			decision, reason, findings := e.inspectToolInvocation(req.CWD, "read_file", req.Args)
+			if decision == "deny" || decision == "incomplete" {
+				return PiHookResponse{Decision: "block", Reason: reason, Findings: findings}
+			}
+		}
 		if strings.TrimSpace(req.Text) == "" {
 			return PiHookResponse{Decision: "allow"}
 		}
-		findings, err := e.ScanBytes([]byte(req.Text), req.CWD, "pi:"+req.Kind, "", ScanOptions{
+		findings, err := e.ScanBytes([]byte(req.Text), req.CWD, harnessTag+":"+req.Kind, "", ScanOptions{
 			Profile:     ProfileCloudSession,
 			RepoRoot:    req.CWD,
 			TreatAsText: true,
@@ -1646,16 +1665,26 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 		}
 		if len(blocked) > 0 {
 			reason := summarizeFindings(blocked)
-			if req.Kind == "tool_result" || req.Kind == "context" || req.Kind == "request" {
-				e.RecordAndNotify("Pi", req.Kind, "sanitize", req.CWD, req.ToolName, blocked, "policy.block")
+			switch req.Kind {
+			case "tool_result", "tool_after", "context", "request":
+				e.RecordAndNotify(harness, req.Kind, "sanitize", req.CWD, req.ToolName, blocked, "policy.block")
 				return PiHookResponse{
 					Decision:      "sanitize",
 					Reason:        reason,
 					SanitizedText: fmt.Sprintf("[REDACTED BY EGRESS-GUARD: %s]", reason),
 					Findings:      blocked,
 				}
+			case "http_request":
+				e.RecordAndNotify(harness, req.Kind, "block", req.CWD, req.ToolName, blocked, "policy.block")
+				return PiHookResponse{
+					Decision:      "block",
+					Reason:        reason,
+					SanitizedText: fmt.Sprintf("[REDACTED BY EGRESS-GUARD: %s]", reason),
+					Findings:      blocked,
+				}
+			default:
+				return PiHookResponse{Decision: "block", Reason: reason, Findings: blocked}
 			}
-			return PiHookResponse{Decision: "block", Reason: reason, Findings: blocked}
 		}
 		if len(warnings) > 0 {
 			return PiHookResponse{Decision: "warn", Reason: fmt.Sprintf("Advisory PII warning (%d item(s))", len(warnings)), Findings: warnings}
@@ -1665,8 +1694,8 @@ func (e *Engine) HandlePiHook(req PiHookRequest) PiHookResponse {
 	default:
 		return PiHookResponse{
 			Decision:      "block",
-			Reason:        fmt.Sprintf("Blocked by egress-guard: unrecognized Pi hook kind %q", req.Kind),
-			SanitizedText: "[REDACTED BY EGRESS-GUARD: unrecognized Pi hook kind]",
+			Reason:        fmt.Sprintf("Blocked by egress-guard: unrecognized %s hook kind %q", harness, req.Kind),
+			SanitizedText: "[REDACTED BY EGRESS-GUARD: unrecognized hook kind]",
 		}
 	}
 }

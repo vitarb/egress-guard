@@ -38,7 +38,11 @@ egress-guard doctor-check
 | **Antigravity** | `PreToolUse`, `PreInvocation` | POSIX shell AST, PDF/archive/image pre-read & `curl` upload guard, two-layer session quarantine |
 | **Claude Code** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks, tool/document/image denials, post-tool halt + session quarantine |
 | **Codex** | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | Prompt blocks before rollout, shell/file/image denials, tool-output redaction |
+| **OpenCode (v2.6+)** | Native `Plugin.define` (`integrations/opencode/`) | Prompt + attachment blocks, tool/shell denials, in-place output/error redaction, outbound `http.request` sweep; loopback local models bypass automatically |
 | **Pi** | 6 lifecycle hooks + optional `serve-uds` | Full outbound payload scrubbing; managed local loopback models bypass automatically |
+| **Gemini CLI** | `BeforeAgent`, `BeforeTool`, `AfterTool` | Strict-JSON prompt blocks, shell/file/image denials, post-tool halt |
+| **Cursor** | `beforeSubmitPrompt`, `beforeShellExecution`, `beforeReadFile`, `beforeMCPExecution`, `preToolUse`, `postToolUse` | Prompt/attachment blocks, shell/file/MCP denials, post-tool halt |
+| **Windsurf Cascade** | `pre_user_prompt`, `pre_read_code`, `pre_write_code`, `pre_run_command`, `pre_mcp_tool_use` | Exit-code-2 hard blocks with stderr explanations, safe secret-removal edits, observational post-hook alerts |
 | **Git 2.56+** | `pre-commit`, `commit-msg`, `pre-push` | Staged blob scan + full reachable history walk (catches commit-then-delete leaks) |
 | **CLI / Docs** | `egress-guard scan` | Files, directories, `--stdin`, `--stdin-json`, optional offline CPU GLiNER2 (`--deep`) |
 
@@ -144,9 +148,78 @@ Because Antigravity retains rejected `USER_INPUT` steps in its trajectory, a blo
 </details>
 
 <details>
+<summary><strong>OpenCode v2.6+</strong> (<code>~/.config/opencode/opencode.json</code>)</summary>
+
+Register the plugin directory in `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "plugins": [
+    { "package": "/path/to/egress-guard/integrations/opencode" }
+  ]
+}
+```
+
+Verified loopback providers (`127.0.0.1` / `localhost` / `[::1]`) bypass cloud gating automatically while cloud sessions and cloud subagents enforce prompt, tool, shell, output-redaction, and outbound `http.request` checks (fail-closed on scanner/transport errors; `EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
+
+</details>
+
+<details>
 <summary><strong>Pi</strong> (<code>~/.pi/agent/extensions/egress-guard.ts</code>)</summary>
 
 Symlink `integrations/pi/egress-guard.ts` into `~/.pi/agent/extensions/`. Managed local loopback endpoints in `~/.pi/agent/models.json` bypass cloud gating automatically; cloud sessions fail closed on scanner/transport errors (`EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
+
+</details>
+
+<details>
+<summary><strong>Gemini CLI</strong> (<code>~/.gemini/settings.json</code>)</summary>
+
+```json
+{
+  "hooks": {
+    "BeforeAgent": [{ "hooks": [{ "type": "command", "command": "egress-guard hook gemini", "timeout": 5000 }] }],
+    "BeforeTool": [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "egress-guard hook gemini", "timeout": 5000 }] }],
+    "AfterTool": [{ "matcher": ".*", "hooks": [{ "type": "command", "command": "egress-guard hook gemini", "timeout": 5000 }] }]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Cursor</strong> (<code>~/.cursor/hooks.json</code>)</summary>
+
+```json
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [{ "command": "egress-guard hook cursor", "timeout": 5 }],
+    "beforeShellExecution": [{ "command": "egress-guard hook cursor", "timeout": 5 }],
+    "beforeReadFile": [{ "command": "egress-guard hook cursor", "timeout": 5 }],
+    "beforeMCPExecution": [{ "command": "egress-guard hook cursor", "timeout": 5 }],
+    "postToolUse": [{ "command": "egress-guard hook cursor", "timeout": 5 }]
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><strong>Windsurf Cascade</strong> (<code>~/.codeium/windsurf/hooks.json</code>)</summary>
+
+```json
+{
+  "hooks": {
+    "pre_user_prompt": [{ "command": "egress-guard hook windsurf", "show_output": true }],
+    "pre_read_code": [{ "command": "egress-guard hook windsurf", "show_output": true }],
+    "pre_write_code": [{ "command": "egress-guard hook windsurf", "show_output": true }],
+    "pre_run_command": [{ "command": "egress-guard hook windsurf", "show_output": true }],
+    "pre_mcp_tool_use": [{ "command": "egress-guard hook windsurf", "show_output": true }]
+  }
+}
+```
+
+Blocks return exit code `2` with the redacted rule summary on `stderr`.
 
 </details>
 
@@ -184,7 +257,7 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 | `allow.toml` | Fingerprinted false-positive exceptions via `egress-guard allow --repo ... --path ... --rule ... --fingerprint ...` |
 
 **Operator recovery & single-session bypass:**
-- Launch any harness without egress hooks for one session: `EGRESS_GUARD_DISABLED=1 agy` (also works for `claude`, `codex`, `pi`; intentionally ignored by Git hooks — use `--no-verify` for manual Git overrides).
+- Launch any harness without egress hooks for one session: `EGRESS_GUARD_DISABLED=1 agy` (works across all supported harnesses; intentionally ignored by Git hooks — use `--no-verify` for manual Git overrides).
 - Narrow overrides: `EGRESS_GUARD_NO_PRIVATE=1` skips `pii-private.toml` only.
 - Inspect or clear quarantined sessions: `egress-guard unquarantine [--list | --all | <session-id>]`.
 - Inspect recent blocked events: `egress-guard events [-n 20] [--json] [--clear]`.

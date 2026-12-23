@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -104,7 +105,12 @@ func (e *Engine) ServePiUDS(ctx context.Context, sockPath string) error {
 				_, _ = c.Write(append(resp, '\n'))
 				return
 			}
-			resp := e.HandlePiHook(req)
+			var resp PiHookResponse
+			if strings.EqualFold(strings.TrimSpace(req.Harness), "opencode") {
+				resp = e.HandleOpenCodeHook(req)
+			} else {
+				resp = e.HandlePiHook(req)
+			}
 			out, _ := json.Marshal(resp)
 			_, _ = c.Write(append(out, '\n'))
 		}(conn)
