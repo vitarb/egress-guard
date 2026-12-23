@@ -7,7 +7,7 @@
 
 Stops API keys, credentials, private PII, and sensitive documents from leaving your machine before cloud models or Git remotes ever see them. Ships as one static Go binary (`CGO_ENABLED=0`, ~2 ms clean path guard, zero network during scanning; `pre-push` optionally uses `gh` once per uncached GitHub remote to detect private repos and fails safe to `public-strict` offline).
 
-![egress-guard live demo](docs/demo.png)
+![egress-guard architecture, live blocks, desktop alert, and Linux tray applet](docs/demo.png)
 
 ---
 
@@ -263,9 +263,15 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
   - **Quarantined** (Antigravity / Claude Code): locks the next cloud turn when unsent transcript history still holds a blocked prompt or leaked output (start `/new` or `/clear`).
   - **Grounded** (`taint_on_ingest = true`, `ground_on_tripwire = true`): grounds outbound network tools (`websearch`, `webfetch`, cloud `subagent`, remote MCPs, outbound `curl`/`scp`/`gh`) after a local session reads sensitive data or any session trips an outbound block, while local tools keep working normally.
   - Inspect or clear either lock in one command: `egress-guard unlock` (or `--json`), `egress-guard unlock [--harness NAME] [--mode quarantined|grounded] <session-id>`, or `egress-guard unlock --all`.
-- **Optional Linux system tray applet** ([egress-guard-tray.py](integrations/tray/egress-guard-tray.py), [systemd example](examples/egress-guard-tray.service.example)): shows a 3-state shield (armed / locked / recent alert) with grouped quarantined & grounded sessions, clean fixed-vocabulary summaries, jump-to-window navigation (`i3`/`sway`/`wmctrl`) with automatic terminal reopen fallback when a window is closed, direct one-click per-session unlock, and coalesced recent blocks capped to prevent screen overflow; auto-selects GTK3 `StatusIcon` (X11/i3bar/XFCE) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
 - Inspect recent blocked events: `egress-guard events [-n 20] [--json] [--clear]`.
-- **Desktop notifications & retry-loop alerts:** Autonomous tool denials (`PreToolUse`/`PostToolUse`/Pi) and Git hook blocks fire non-blocking, strictly sanitized desktop alerts (`notify-send` on Linux, `osascript` on macOS, or custom `notify_command` receiving sanitized JSON with `window_id` for click-to-focus WM bridges). Never leaks raw secrets/commands/full paths, suppresses duplicates with a 30s cooldown, escalates to **`critical`** urgency on 3+ blocks in the same workspace within 5 minutes, and stays silent in SSH/CI (`notify = "off"` or `EGRESS_GUARD_NO_NOTIFY=1` disables).
+
+### Desktop Notifications & Linux System Tray (Optional)
+
+- **Desktop notifications & retry-loop alerts:** Autonomous tool denials (`PreToolUse`/`PostToolUse`/OpenCode/Pi) and Git hook blocks fire non-blocking, strictly sanitized desktop alerts (`notify-send` on Linux, `osascript` on macOS, or custom `notify_command` receiving sanitized JSON with `window_id` for click-to-focus WM bridges). Never echoes raw secrets, commands, or full paths, suppresses duplicates with a 30s cooldown, escalates to **`critical`** urgency on 3+ blocks in the same workspace within 5 minutes, and stays silent in SSH/CI (`notify = "off"` or `EGRESS_GUARD_NO_NOTIFY=1` disables).
+- **Portable Linux system tray applet** ([egress-guard-tray.py](integrations/tray/egress-guard-tray.py), [systemd example](examples/egress-guard-tray.service.example)):
+  - 3-state shield icon (**Armed** / **Locked** / **Recent Alert**), auto-selecting GTK3 `StatusIcon` (X11/i3bar/XFCE/Polybar) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
+  - Groups `QUARANTINED` and `EGRESS GROUNDED` sessions with fixed-vocabulary summaries, hard menu height caps + overflow submenu (never overflows the screen), and coalesced `RECENT BLOCKS`.
+  - Per-session submenu: **`Jump to Window · Workspace N`** (`i3`/`sway`/`wmctrl`) when the terminal is live, automatic **`Open Session in Terminal`** (`$TERMINAL` / standard Linux terminals) when the window is closed, and direct one-click scoped **`Unlock Egress`** / **`Clear Quarantine`**.
 
 ---
 
@@ -277,7 +283,7 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 
 ```bash
 go test -race -v ./...
-./scripts/redteam_harness.py   # zero-egress bwrap adversarial suite (requires bubblewrap + node)
+./scripts/redteam_harness.py   # 126-probe zero-egress bwrap adversarial suite (requires bubblewrap + node)
 ```
 
 ## License
