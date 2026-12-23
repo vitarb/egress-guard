@@ -974,9 +974,9 @@ await checkThrows("opencode_ts_local_taint_first_try_base64_block", async () => 
 await checkThrows("opencode_ts_local_taint_shell_local_still_allow", async () => {{
   await toolHooks["execute.before"]({{ sessionID: "sess-local-taint", tool: "shell", input: {{ command: "ls -la" }} }});
 }}, false);
-// Self-ungrounding via shell is blocked (anti-tamper)!
-await checkThrows("opencode_ts_local_taint_shell_unground_tamper_block", async () => {{
-  await toolHooks["execute.before"]({{ sessionID: "sess-local-taint", tool: "shell", input: {{ command: "egress-guard unground --all" }} }});
+// Self-unlocking via shell is blocked (anti-tamper)!
+await checkThrows("opencode_ts_local_taint_shell_unlock_tamper_block", async () => {{
+  await toolHooks["execute.before"]({{ sessionID: "sess-local-taint", tool: "shell", input: {{ command: "egress-guard unlock --all" }} }});
 }}, true);
 
 await checkThrows("opencode_ts_local_webfetch_encoded_block", async () => {{

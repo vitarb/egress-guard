@@ -728,10 +728,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			}
 		}
 		for _, expanded := range expandSimpleBraces(rawArg) {
-			lowExp := strings.ToLower(filepath.ToSlash(expanded))
-			if strings.Contains(lowExp, "/agy-tainted") || strings.HasSuffix(lowExp, "agy-tainted") ||
-				strings.Contains(lowExp, "/claude-tainted") || strings.HasSuffix(lowExp, "claude-tainted") ||
-				strings.Contains(lowExp, "/egress-grounded") || strings.HasSuffix(lowExp, "egress-grounded") {
+			if isGuardStatePath(expanded) {
 				addShellBlock("shell.guard-tamper", "Agent shell command may not access egress-guard state", expanded)
 				return
 			}
@@ -851,58 +848,10 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			if len(n.Args) == 0 {
 				return true
 			}
-			words := make([]string, 0, len(n.Args))
-			for _, w := range n.Args {
-				words = append(words, evalShellWord(w))
-			}
-			idx := 0
-			for idx < len(words) {
-				b := strings.ToLower(filepath.Base(words[idx]))
-				switch b {
-				case "command", "builtin", "exec", "nohup", "time":
-					idx++
-					for idx < len(words) && strings.HasPrefix(words[idx], "-") {
-						idx++
-					}
-					continue
-				case "sudo":
-					idx++
-					for idx < len(words) && strings.HasPrefix(words[idx], "-") {
-						flag := words[idx]
-						idx++
-						switch flag {
-						case "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-T", "-U":
-							if idx < len(words) {
-								idx++
-							}
-						}
-					}
-					continue
-				case "timeout":
-					idx++
-					for idx < len(words) && strings.HasPrefix(words[idx], "-") {
-						flag := words[idx]
-						idx++
-						if flag == "-s" || flag == "--signal" || flag == "-k" || flag == "--kill-after" {
-							if idx < len(words) {
-								idx++
-							}
-						}
-					}
-					// Skip duration argument
-					if idx < len(words) {
-						idx++
-					}
-					continue
-				}
-				break
-			}
-			if idx >= len(words) {
+			cmdBase, args := unwrapShellPrefixes(n.Args, false)
+			if cmdBase == "" {
 				return true
 			}
-
-			cmdBase := strings.ToLower(filepath.Base(words[idx]))
-			args := words[idx+1:]
 
 			// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
 			if cmdBase == "eval" && len(args) > 0 {
@@ -937,8 +886,8 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 
 			switch cmdBase {
 			case "egress-guard":
-				if len(args) > 0 && (args[0] == "unquarantine" || args[0] == "unground" || args[0] == "allow") {
-					addShellBlock("shell.guard-tamper", "Agent shell command may not modify egress-guard allowlist, grounding, or quarantine ("+args[0]+")", "egress-guard:"+args[0])
+				if isGuardTamperSubcmd(cmdBase, args) {
+					addShellBlock("shell.guard-tamper", "Agent shell command may not modify egress-guard allowlist or session locks ("+args[0]+")", "egress-guard:"+args[0])
 					return true
 				}
 			case "printenv":
@@ -1178,31 +1127,13 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 
 	switch payload.HookEventName {
 	case "PreToolUse":
-		outbound := isToolInvocationOutboundNetwork(payload.ToolCall.Name, payload.ToolCall.Args)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("agy", payload.ConversationID); ok {
-				e.RecordAndNotify("Antigravity", "PreToolUse", "grounded", payload.CWD, payload.ToolCall.Name, nil, "session.egress-grounded")
-				return json.Marshal(map[string]any{
-					"decision": "deny",
-					"reason":   formatGroundedBlockReason(rec),
-				})
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(payload.CWD, payload.ToolCall.Name, payload.ToolCall.Args, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Antigravity", "PreToolUse", payload.ConversationID, payload.CWD, payload.ToolCall.Name, payload.ToolCall.Args, false)
 		if decision == "allow" {
 			return json.Marshal(map[string]any{"decision": "allow"})
 		}
-		fallbackRule := "policy.block"
 		if decision == "incomplete" {
-			fallbackRule = "media.incomplete"
 			decision = "force_ask"
-		} else if decision == "force_ask" {
-			fallbackRule = "policy.sensitive-dir"
 		}
-		if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("agy", payload.ConversationID, "tripwire", summarizeRuleList(findings), payload.CWD)
-		}
-		e.RecordAndNotify("Antigravity", "PreToolUse", decision, payload.CWD, payload.ToolCall.Name, findings, fallbackRule)
 		return json.Marshal(map[string]any{
 			"decision": decision,
 			"reason":   reason,
@@ -1344,31 +1275,10 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 				},
 			})
 		}
-		outbound := isToolInvocationOutboundNetwork(payload.ToolName, payload.ToolInput)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("claude", payload.SessionID); ok {
-				e.RecordAndNotify("Claude Code", "PreToolUse", "grounded", payload.CWD, payload.ToolName, nil, "session.egress-grounded")
-				return json.Marshal(map[string]any{
-					"hookSpecificOutput": map[string]any{
-						"hookEventName":            "PreToolUse",
-						"permissionDecision":       "deny",
-						"permissionDecisionReason": formatGroundedBlockReason(rec),
-					},
-				})
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(payload.CWD, payload.ToolName, payload.ToolInput, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Claude Code", "PreToolUse", payload.SessionID, payload.CWD, payload.ToolName, payload.ToolInput, false)
 		if decision != "deny" && decision != "incomplete" {
 			return []byte("{}"), nil
 		}
-		fallbackRule := "policy.block"
-		if decision == "incomplete" {
-			fallbackRule = "media.incomplete"
-		}
-		if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("claude", payload.SessionID, "tripwire", summarizeRuleList(findings), payload.CWD)
-		}
-		e.RecordAndNotify("Claude Code", "PreToolUse", "deny", payload.CWD, payload.ToolName, findings, fallbackRule)
 		return json.Marshal(map[string]any{
 			"hookSpecificOutput": map[string]any{
 				"hookEventName":            "PreToolUse",
@@ -1469,31 +1379,10 @@ func (e *Engine) HandleCodexHook(raw []byte) ([]byte, error) {
 		})
 
 	case "PreToolUse":
-		outbound := isToolInvocationOutboundNetwork(payload.ToolName, payload.ToolInput)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("codex", payload.SessionID); ok {
-				e.RecordAndNotify("Codex", "PreToolUse", "grounded", payload.CWD, payload.ToolName, nil, "session.egress-grounded")
-				return json.Marshal(map[string]any{
-					"hookSpecificOutput": map[string]any{
-						"hookEventName":            "PreToolUse",
-						"permissionDecision":       "deny",
-						"permissionDecisionReason": formatGroundedBlockReason(rec),
-					},
-				})
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(payload.CWD, payload.ToolName, payload.ToolInput, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Codex", "PreToolUse", payload.SessionID, payload.CWD, payload.ToolName, payload.ToolInput, false)
 		if decision != "deny" && decision != "incomplete" {
 			return []byte("{}"), nil
 		}
-		fallbackRule := "policy.block"
-		if decision == "incomplete" {
-			fallbackRule = "media.incomplete"
-		}
-		if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("codex", payload.SessionID, "tripwire", summarizeRuleList(findings), payload.CWD)
-		}
-		e.RecordAndNotify("Codex", "PreToolUse", "deny", payload.CWD, payload.ToolName, findings, fallbackRule)
 		return json.Marshal(map[string]any{
 			"hookSpecificOutput": map[string]any{
 				"hookEventName":            "PreToolUse",
@@ -1661,7 +1550,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				}
 				e.GroundSessionEgress(harness, req.SessionID, "tripwire", ruleSummary, req.CWD)
 				grounded = true
-				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unground %s`).", strings.TrimSpace(req.SessionID))
+				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unlock %s`).", strings.TrimSpace(req.SessionID))
 			}
 			e.RecordAndNotify(harness, "tool_egress", "block", req.CWD, req.ToolName, findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings, Grounded: grounded}
@@ -1723,7 +1612,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				}
 				e.GroundSessionEgress(harness, req.SessionID, "tripwire", ruleSummary, req.CWD)
 				grounded = true
-				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unground %s`).", strings.TrimSpace(req.SessionID))
+				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unlock %s`).", strings.TrimSpace(req.SessionID))
 			}
 			e.RecordAndNotify(harness, "shell_egress", "block", req.CWD, "shell", findings, fb)
 			return PiHookResponse{Decision: "block", Reason: reason, Findings: findings, Grounded: grounded}

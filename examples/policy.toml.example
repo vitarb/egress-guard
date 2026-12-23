@@ -55,7 +55,7 @@ private_visibility_ttl_seconds = 900
 #   remote MCPs, outbound curl/scp/gh) for a local-model session once it reads sensitive secrets/PII.
 #   Local tools stay 100% usable; stops even first-try obfuscated (base64/reversed/dashless) exfiltration.
 # - ground_on_tripwire: grounds all subsequent outbound egress tools for a session once any outbound
-#   tool call trips a blocking rule until you start a new session or run `egress-guard unground`.
+#   tool call trips a blocking rule until you start a new session or run `egress-guard unlock`.
 # taint_on_ingest = true
 # ground_on_tripwire = true
 

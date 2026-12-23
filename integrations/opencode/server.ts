@@ -501,7 +501,7 @@ export default Plugin.define({
         if (resp.grounded && sid) {
           groundedSessions.add(sid);
         } else if (resp.decision === "allow" && sid) {
-          // Operator may have run `egress-guard unground`; stay synchronized with Go disk state.
+          // Operator may have run `egress-guard unlock`; stay synchronized with Go disk state.
           groundedSessions.delete(sid);
         }
         if (resp.decision === "block" || resp.decision === "sanitize") {

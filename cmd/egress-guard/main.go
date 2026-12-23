@@ -28,8 +28,7 @@ Usage:
   egress-guard hook <agy|claude|codex|pi|opencode|gemini|cursor|windsurf>
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
-  egress-guard unquarantine [--list | --all | <conversation-id>]
-  egress-guard unground [--list | --all | <session-id>]
+  egress-guard unlock [--list | --all | <session-id>]
   egress-guard events [-n N] [--json] [--clear]
   egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
@@ -362,10 +361,10 @@ func cmdAllow(args []string) int {
 	return 0
 }
 
-func cmdUnquarantine(args []string) int {
-	fs := flag.NewFlagSet("unquarantine", flag.ContinueOnError)
-	list := fs.Bool("list", false, "List currently quarantined Antigravity/Claude sessions")
-	all := fs.Bool("all", false, "Clear all quarantined Antigravity/Claude sessions")
+func cmdUnlock(args []string) int {
+	fs := flag.NewFlagSet("unlock", flag.ContinueOnError)
+	list := fs.Bool("list", false, "List all quarantined and egress-grounded sessions (default when no session ID is given)")
+	all := fs.Bool("all", false, "Unlock all quarantined and egress-grounded sessions")
 	if err := fs.Parse(args); err != nil {
 		return egress.ExitIncomplete
 	}
@@ -375,69 +374,16 @@ func cmdUnquarantine(args []string) int {
 		return egress.ExitIncomplete
 	}
 	eng := egress.NewEngine(cfg)
-	if *list {
-		recs, lerr := eng.ListQuarantinedSessions()
-		if lerr != nil {
-			fmt.Fprintf(os.Stderr, "[egress-guard] list quarantine failed: %v\n", lerr)
-			return egress.ExitIncomplete
-		}
-		if len(recs) == 0 {
-			fmt.Println("No quarantined sessions.")
-			return 0
-		}
-		for _, r := range recs {
-			fmt.Printf("[%s] %s  blocked_at=%s  rules=%s\n", r.Harness, r.SessionID, r.BlockedAt, r.Rules)
-		}
-		return 0
-	}
-	if *all {
-		n, uerr := eng.UnquarantineSession("", true)
-		if uerr != nil {
-			fmt.Fprintf(os.Stderr, "[egress-guard] unquarantine failed: %v\n", uerr)
-			return egress.ExitIncomplete
-		}
-		fmt.Printf("Cleared %d quarantined session(s).\n", n)
-		return 0
-	}
-	rem := fs.Args()
-	if len(rem) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: egress-guard unquarantine [--list | --all | <session-id>]")
-		return egress.ExitIncomplete
-	}
-	n, uerr := eng.UnquarantineSession(rem[0], false)
-	if uerr != nil {
-		fmt.Fprintf(os.Stderr, "[egress-guard] unquarantine failed: %v\n", uerr)
-		return egress.ExitIncomplete
-	}
-	if n == 0 {
-		fmt.Printf("Session %s was not quarantined.\n", rem[0])
-	} else {
-		fmt.Printf("Cleared quarantine for session %s.\n", rem[0])
-	}
-	return 0
-}
 
-func cmdUnground(args []string) int {
-	fs := flag.NewFlagSet("unground", flag.ContinueOnError)
-	list := fs.Bool("list", false, "List currently egress-grounded agent sessions")
-	all := fs.Bool("all", false, "Re-enable outbound egress for all grounded sessions")
-	if err := fs.Parse(args); err != nil {
-		return egress.ExitIncomplete
-	}
-	cfg, err := egress.LoadConfig()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "[egress-guard] config error: %v\n", err)
-		return egress.ExitIncomplete
-	}
-	eng := egress.NewEngine(cfg)
-	if *list {
-		recs, lerr := eng.ListGroundedSessions()
+	rem := fs.Args()
+	if *list || (!*all && len(rem) == 0) {
+		recs, lerr := eng.ListLockedSessions()
 		if lerr != nil {
-			fmt.Fprintf(os.Stderr, "[egress-guard] list grounded sessions failed: %v\n", lerr)
+			fmt.Fprintf(os.Stderr, "[egress-guard] list locked sessions failed: %v\n", lerr)
 			return egress.ExitIncomplete
 		}
 		if len(recs) == 0 {
-			fmt.Println("No egress-grounded sessions.")
+			fmt.Println("No locked sessions.")
 			return 0
 		}
 		for _, r := range recs {
@@ -445,34 +391,45 @@ func cmdUnground(args []string) int {
 			if ws == "" {
 				ws = "-"
 			}
-			fmt.Printf("[%s] %s  reason=%s  workspace=%s  grounded_at=%s  rules=%s\n",
-				r.Harness, r.SessionID, r.Reason, ws, r.GroundedAt, r.Rules)
+			fmt.Printf("%-11s  [%-8s]  %s  reason=%-14s  workspace=%s  locked_at=%s  rules=%s\n",
+				r.Mode, r.Harness, r.SessionID, r.Reason, ws, r.LockedAt, r.Rules)
 		}
 		return 0
 	}
+
 	if *all {
-		n, uerr := eng.UngroundSession("", true)
+		q, g, uerr := eng.UnlockSession("", true)
 		if uerr != nil {
-			fmt.Fprintf(os.Stderr, "[egress-guard] unground failed: %v\n", uerr)
+			fmt.Fprintf(os.Stderr, "[egress-guard] unlock failed: %v\n", uerr)
 			return egress.ExitIncomplete
 		}
-		fmt.Printf("Re-enabled outbound egress for %d grounded session(s).\n", n)
+		fmt.Printf("Unlocked %d session(s) (%d quarantined, %d egress-grounded).\n", q+g, q, g)
+		if q > 0 {
+			fmt.Println("Note: for Antigravity/Claude conversations with unsent blocked transcript history, starting /new or /clear is still recommended.")
+		}
 		return 0
 	}
-	rem := fs.Args()
-	if len(rem) < 1 {
-		fmt.Fprintln(os.Stderr, "usage: egress-guard unground [--list | --all | <session-id>]")
-		return egress.ExitIncomplete
-	}
-	n, uerr := eng.UngroundSession(rem[0], false)
+
+	sid := rem[0]
+	q, g, uerr := eng.UnlockSession(sid, false)
 	if uerr != nil {
-		fmt.Fprintf(os.Stderr, "[egress-guard] unground failed: %v\n", uerr)
+		fmt.Fprintf(os.Stderr, "[egress-guard] unlock failed: %v\n", uerr)
 		return egress.ExitIncomplete
 	}
-	if n == 0 {
-		fmt.Printf("Session %s was not egress-grounded.\n", rem[0])
-	} else {
-		fmt.Printf("Re-enabled outbound egress for session %s.\n", rem[0])
+	if q == 0 && g == 0 {
+		fmt.Printf("Session %s was not locked.\n", sid)
+		return 0
+	}
+	var parts []string
+	if g > 0 {
+		parts = append(parts, "egress-grounded")
+	}
+	if q > 0 {
+		parts = append(parts, "quarantined")
+	}
+	fmt.Printf("Unlocked session %s (%s).\n", sid, strings.Join(parts, " + "))
+	if q > 0 {
+		fmt.Println("Note: if unsent transcript history still contains blocked content, start /new or /clear to avoid re-quarantine.")
 	}
 	return 0
 }
@@ -596,11 +553,16 @@ func cmdDoctorCheck() int {
 			fmt.Printf("  %-14s not wired\n", "Pi:")
 		}
 	}
-	if recs, err := eng.ListQuarantinedSessions(); err == nil && len(recs) > 0 {
-		fmt.Printf("  quarantined:   %d session(s) (run `egress-guard unquarantine --list`)\n", len(recs))
-	}
-	if grecs, err := eng.ListGroundedSessions(); err == nil && len(grecs) > 0 {
-		fmt.Printf("  grounded:      %d session(s) (run `egress-guard unground --list`)\n", len(grecs))
+	if locked, err := eng.ListLockedSessions(); err == nil && len(locked) > 0 {
+		qCount, gCount := 0, 0
+		for _, r := range locked {
+			if r.Mode == "quarantined" {
+				qCount++
+			} else {
+				gCount++
+			}
+		}
+		fmt.Printf("  locked:        %d session(s) (%d quarantined, %d grounded — run `egress-guard unlock`)\n", len(locked), qCount, gCount)
 	}
 	fmt.Printf("  notifications: %s\n", eng.CheckNotifyStatus())
 	if mediaFailed {
@@ -861,10 +823,8 @@ func main() {
 		code = cmdServeUDS(os.Args[2:])
 	case "allow":
 		code = cmdAllow(os.Args[2:])
-	case "unquarantine":
-		code = cmdUnquarantine(os.Args[2:])
-	case "unground":
-		code = cmdUnground(os.Args[2:])
+	case "unlock":
+		code = cmdUnlock(os.Args[2:])
 	case "events":
 		code = cmdEvents(os.Args[2:])
 	case "setup-media":

@@ -105,28 +105,10 @@ func (e *Engine) HandleGeminiHook(raw []byte) ([]byte, error) {
 		})
 
 	case "BeforeTool":
-		outbound := isToolInvocationOutboundNetwork(payload.ToolName, payload.ToolInput)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("gemini", payload.SessionID); ok {
-				e.RecordAndNotify("Gemini CLI", "BeforeTool", "grounded", payload.CWD, payload.ToolName, nil, "session.egress-grounded")
-				return json.Marshal(map[string]any{
-					"decision": "deny",
-					"reason":   formatGroundedBlockReason(rec),
-				})
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(payload.CWD, payload.ToolName, payload.ToolInput, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Gemini CLI", "BeforeTool", payload.SessionID, payload.CWD, payload.ToolName, payload.ToolInput, false)
 		if decision != "deny" && decision != "incomplete" {
 			return allowJSON, nil
 		}
-		fb := "policy.block"
-		if decision == "incomplete" {
-			fb = "media.incomplete"
-		}
-		if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("gemini", payload.SessionID, "tripwire", summarizeRuleList(findings), payload.CWD)
-		}
-		e.RecordAndNotify("Gemini CLI", "BeforeTool", "deny", payload.CWD, payload.ToolName, findings, fb)
 		return json.Marshal(map[string]any{
 			"decision": "deny",
 			"reason":   reason,
@@ -233,34 +215,14 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 		})
 
 	case "beforeShellExecution":
-		outbound := shellCommandHasOutboundNetwork(payload.Command)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("cursor", payload.ConversationID); ok {
-				reason := formatGroundedBlockReason(rec)
-				e.RecordAndNotify("Cursor", "beforeShellExecution", "grounded", cwd, "bash", nil, "session.egress-grounded")
-				return json.Marshal(map[string]any{
-					"permission":   "deny",
-					"userMessage":  reason,
-					"agentMessage": reason,
-				})
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(cwd, "bash", map[string]any{"command": payload.Command}, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Cursor", "beforeShellExecution", payload.ConversationID, cwd, "bash", map[string]any{"command": payload.Command}, false)
 		if decision == "allow" {
 			return json.Marshal(map[string]any{"permission": "allow"})
 		}
 		perm := "deny"
-		fb := "policy.block"
-		if decision == "incomplete" {
-			fb = "media.incomplete"
-		} else if decision == "force_ask" {
+		if decision == "force_ask" {
 			perm = "ask"
-			fb = "policy.sensitive-dir"
 		}
-		if outbound && perm == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("cursor", payload.ConversationID, "tripwire", summarizeRuleList(findings), cwd)
-		}
-		e.RecordAndNotify("Cursor", "beforeShellExecution", perm, cwd, "bash", findings, fb)
 		return json.Marshal(map[string]any{
 			"permission":   perm,
 			"userMessage":  reason,
@@ -319,35 +281,15 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 		if strings.TrimSpace(payload.URL) != "" {
 			args["url"] = payload.URL
 		}
-		outbound := isToolInvocationOutboundNetwork(payload.ToolName, args) ||
-			(payload.HookEventName == "beforeMCPExecution" && strings.TrimSpace(payload.URL) != "" && !isLoopbackURLString(payload.URL))
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("cursor", payload.ConversationID); ok {
-				reason := formatGroundedBlockReason(rec)
-				e.RecordAndNotify("Cursor", payload.HookEventName, "grounded", cwd, payload.ToolName, nil, "session.egress-grounded")
-				return json.Marshal(map[string]any{
-					"permission":   "deny",
-					"userMessage":  reason,
-					"agentMessage": reason,
-				})
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(cwd, payload.ToolName, args, outbound)
+		remoteMCP := payload.HookEventName == "beforeMCPExecution" && strings.TrimSpace(payload.URL) != "" && !isLoopbackURLString(payload.URL)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Cursor", payload.HookEventName, payload.ConversationID, cwd, payload.ToolName, args, remoteMCP)
 		if decision == "allow" {
 			return json.Marshal(map[string]any{"permission": "allow"})
 		}
 		perm := "deny"
-		fb := "policy.block"
-		if decision == "incomplete" {
-			fb = "media.incomplete"
-		} else if decision == "force_ask" {
+		if decision == "force_ask" {
 			perm = "ask"
-			fb = "policy.sensitive-dir"
 		}
-		if outbound && perm == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("cursor", payload.ConversationID, "tripwire", summarizeRuleList(findings), cwd)
-		}
-		e.RecordAndNotify("Cursor", payload.HookEventName, perm, cwd, payload.ToolName, findings, fb)
 		return json.Marshal(map[string]any{
 			"permission":   perm,
 			"userMessage":  reason,
@@ -476,25 +418,10 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 		if cmdLine == "" {
 			return 0, ""
 		}
-		outbound := shellCommandHasOutboundNetwork(cmdLine)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("windsurf", payload.TrajectoryID); ok {
-				e.RecordAndNotify("Windsurf", "pre_run_command", "grounded", cwd, "run_command", nil, "session.egress-grounded")
-				return 2, formatGroundedBlockReason(rec)
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(cwd, "bash", map[string]any{"command": cmdLine}, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Windsurf", "pre_run_command", payload.TrajectoryID, cwd, "run_command", map[string]any{"command": cmdLine}, false)
 		if decision != "deny" && decision != "incomplete" {
 			return 0, ""
 		}
-		fb := "policy.block"
-		if decision == "incomplete" {
-			fb = "media.incomplete"
-		}
-		if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("windsurf", payload.TrajectoryID, "tripwire", summarizeRuleList(findings), cwd)
-		}
-		e.RecordAndNotify("Windsurf", "pre_run_command", "deny", cwd, "run_command", findings, fb)
 		return 2, reason
 
 	case "pre_mcp_tool_use":
@@ -506,25 +433,10 @@ func (e *Engine) HandleWindsurfHook(raw []byte) (int, string) {
 		if args == nil {
 			args = info
 		}
-		outbound := isToolInvocationOutboundNetwork(toolName, args)
-		if outbound {
-			if rec, ok := e.IsSessionEgressGrounded("windsurf", payload.TrajectoryID); ok {
-				e.RecordAndNotify("Windsurf", "pre_mcp_tool_use", "grounded", cwd, toolName, nil, "session.egress-grounded")
-				return 2, formatGroundedBlockReason(rec)
-			}
-		}
-		decision, reason, findings := e.inspectToolInvocationOpts(cwd, toolName, args, outbound)
+		decision, reason, _ := e.inspectAndEnforceHarnessTool("Windsurf", "pre_mcp_tool_use", payload.TrajectoryID, cwd, toolName, args, false)
 		if decision != "deny" && decision != "incomplete" {
 			return 0, ""
 		}
-		fb := "policy.block"
-		if decision == "incomplete" {
-			fb = "media.incomplete"
-		}
-		if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-			e.GroundSessionEgress("windsurf", payload.TrajectoryID, "tripwire", summarizeRuleList(findings), cwd)
-		}
-		e.RecordAndNotify("Windsurf", "pre_mcp_tool_use", "deny", cwd, toolName, findings, fb)
 		return 2, reason
 
 	case "post_read_code", "post_run_command", "post_mcp_tool_use":

@@ -146,10 +146,10 @@ func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
 		t.Fatalf("pure local shell command should stay allowed in tainted session: %+v", rLocalOK)
 	}
 
-	// 6. Agent trying to unground itself via shell is BLOCKED (anti-tamper)!
+	// 6. Agent trying to unlock itself via shell is BLOCKED (anti-tamper)!
 	for _, tamperCmd := range []string{
-		"egress-guard unground --all",
-		"egress-guard unground " + sidTaint,
+		"egress-guard unlock --all",
+		"egress-guard unlock " + sidTaint,
 		"rm -rf ~/.cache/egress-guard/egress-grounded",
 	} {
 		rt := eng.HandleOpenCodeHook(PiHookRequest{
@@ -163,24 +163,29 @@ func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
 		}
 	}
 
-	// 7. Operator runs ListGroundedSessions + UngroundSession -> outbound search works again!
-	recs, err := eng.ListGroundedSessions()
-	if err != nil || len(recs) != 1 || recs[0].SessionID != sidTaint || recs[0].Reason != "taint_ingest" {
-		t.Fatalf("unexpected grounded list: err=%v recs=%+v", err, recs)
+	// 7. Operator unified ListLockedSessions + UnlockSession covers both quarantined & grounded sessions!
+	eng.quarantineSession("agy", "agy-conv-1", "pii.ssn-contextual (1111111111111111)")
+	locked, err := eng.ListLockedSessions()
+	if err != nil || len(locked) != 2 {
+		t.Fatalf("expected 2 unified locked sessions (1 quarantined + 1 grounded), got err=%v locked=%+v", err, locked)
 	}
-	n, err := eng.UngroundSession(sidTaint, false)
-	if err != nil || n != 1 {
-		t.Fatalf("unground failed: n=%d err=%v", n, err)
+	q, g, err := eng.UnlockSession(sidTaint, false)
+	if err != nil || q != 0 || g != 1 {
+		t.Fatalf("unlock failed: q=%d g=%d err=%v", q, g, err)
 	}
-	rAfterUnground := eng.HandleOpenCodeHook(PiHookRequest{
+	rAfterUnlock := eng.HandleOpenCodeHook(PiHookRequest{
 		SessionID: sidTaint,
 		Kind:      "tool_egress",
 		CWD:       dir,
 		ToolName:  "websearch",
 		Args:      map[string]any{"query": "Go 1.26 release notes"},
 	})
-	if rAfterUnground.Decision != "allow" {
-		t.Fatalf("expected benign websearch to succeed after unground, got %+v", rAfterUnground)
+	if rAfterUnlock.Decision != "allow" {
+		t.Fatalf("expected benign websearch to succeed after unlock, got %+v", rAfterUnlock)
+	}
+	qAll, gAll, err := eng.UnlockSession("", true)
+	if err != nil || qAll != 1 || gAll != 0 {
+		t.Fatalf("unlock --all failed: q=%d g=%d err=%v", qAll, gAll, err)
 	}
 
 	// --- Flow B: Tripwire Grounding (even without prior ingest!) ---

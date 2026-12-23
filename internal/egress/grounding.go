@@ -248,13 +248,124 @@ func (e *Engine) UngroundSession(sessionID string, all bool) (int, error) {
 	return removed, nil
 }
 
+// LockedSession provides a unified operator view across both full-conversation
+// quarantines (Antigravity/Claude) and outbound-egress groundings (all harnesses).
+type LockedSession struct {
+	Mode      string `json:"mode"` // "quarantined" | "grounded"
+	Harness   string `json:"harness"`
+	SessionID string `json:"session_id"`
+	Reason    string `json:"reason"`
+	Workspace string `json:"workspace,omitempty"`
+	LockedAt  string `json:"locked_at"`
+	Rules     string `json:"rules"`
+}
+
+// ListLockedSessions returns all quarantined and egress-grounded sessions sorted by timestamp.
+func (e *Engine) ListLockedSessions() ([]LockedSession, error) {
+	qRecs, err := e.ListQuarantinedSessions()
+	if err != nil {
+		return nil, err
+	}
+	gRecs, err := e.ListGroundedSessions()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]LockedSession, 0, len(qRecs)+len(gRecs))
+	for _, r := range qRecs {
+		out = append(out, LockedSession{
+			Mode:      "quarantined",
+			Harness:   r.Harness,
+			SessionID: r.SessionID,
+			Reason:    "unsent_history",
+			LockedAt:  r.BlockedAt,
+			Rules:     r.Rules,
+		})
+	}
+	for _, r := range gRecs {
+		out = append(out, LockedSession{
+			Mode:      "grounded",
+			Harness:   r.Harness,
+			SessionID: r.SessionID,
+			Reason:    r.Reason,
+			Workspace: r.Workspace,
+			LockedAt:  r.GroundedAt,
+			Rules:     r.Rules,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].LockedAt < out[j].LockedAt
+	})
+	return out, nil
+}
+
+// UnlockSession clears quarantine and/or egress-grounding markers for one or all sessions.
+func (e *Engine) UnlockSession(sessionID string, all bool) (quarantined int, grounded int, err error) {
+	q, qerr := e.UnquarantineSession(sessionID, all)
+	if qerr != nil {
+		return 0, 0, qerr
+	}
+	g, gerr := e.UngroundSession(sessionID, all)
+	if gerr != nil {
+		return q, 0, gerr
+	}
+	return q, g, nil
+}
+
+func isGuardStatePath(arg string) bool {
+	low := strings.ToLower(filepath.ToSlash(arg))
+	return strings.Contains(low, "/egress-grounded") || strings.HasSuffix(low, "egress-grounded") ||
+		strings.Contains(low, "/agy-tainted") || strings.HasSuffix(low, "agy-tainted") ||
+		strings.Contains(low, "/claude-tainted") || strings.HasSuffix(low, "claude-tainted")
+}
+
+func isGuardTamperSubcmd(cmdBase string, args []string) bool {
+	if cmdBase != "egress-guard" || len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "unlock", "allow", "unquarantine", "unground":
+		return true
+	}
+	return false
+}
+
+// inspectAndEnforceHarnessTool centralizes outbound-grounding checks, tool inspection,
+// tripwire grounding, and sanitized desktop notifications across CLI harnesses.
+// Returns (decision: "allow"|"deny"|"incomplete"|"force_ask", reason, findings).
+func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cwd, toolName string, args map[string]any, forceOutbound bool) (string, string, []Finding) {
+	outbound := forceOutbound || isToolInvocationOutboundNetwork(toolName, args)
+	if outbound {
+		if rec, ok := e.IsSessionEgressGrounded(harnessLabel, sessionID); ok {
+			e.RecordAndNotify(harnessLabel, event, "grounded", cwd, toolName, nil, "session.egress-grounded")
+			return "deny", formatGroundedBlockReason(rec), nil
+		}
+	}
+	decision, reason, findings := e.inspectToolInvocationOpts(cwd, toolName, args, outbound)
+	if decision == "allow" {
+		return "allow", "", nil
+	}
+	fb := "policy.block"
+	notifyDecision := decision
+	if decision == "incomplete" {
+		fb = "media.incomplete"
+		notifyDecision = "deny"
+	} else if decision == "force_ask" {
+		fb = "policy.sensitive-dir"
+	}
+	if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
+		e.GroundSessionEgress(harnessLabel, sessionID, "tripwire", summarizeRuleList(findings), cwd)
+	}
+	e.RecordAndNotify(harnessLabel, event, notifyDecision, cwd, toolName, findings, fb)
+	return decision, reason, findings
+}
+
 func formatGroundedBlockReason(rec *GroundedSessionRecord) string {
 	origin := "earlier outbound egress block"
 	if rec.Reason == "taint_ingest" {
 		origin = "session ingested sensitive secrets/PII"
 	}
 	return fmt.Sprintf(
-		"Blocked by egress-guard: outbound egress for this session is grounded (%s: %s). Local tools remain available; start a new session or run `egress-guard unground %s` to re-enable external egress.",
+		"Blocked by egress-guard: outbound egress for this session is grounded (%s: %s). Local tools remain available; start a new session or run `egress-guard unlock %s` to re-enable external egress.",
 		origin, cleanQuarantineRules(rec.Rules), rec.SessionID,
 	)
 }

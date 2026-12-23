@@ -141,6 +141,10 @@ func (e *Engine) inspectUploadFile(ctx context.Context, cwd, rawArg string, dedu
 }
 
 func unwrapShellCommandWords(args []*syntax.Word) (string, []string) {
+	return unwrapShellPrefixes(args, true)
+}
+
+func unwrapShellPrefixes(args []*syntax.Word, unwrapEnv bool) (string, []string) {
 	words := make([]string, 0, len(args))
 	for _, w := range args {
 		words = append(words, evalShellWord(w))
@@ -184,6 +188,9 @@ func unwrapShellCommandWords(args []*syntax.Word) (string, []string) {
 			}
 			continue
 		case "env":
+			if !unwrapEnv {
+				break
+			}
 			idx++
 			for idx < len(words) && (strings.HasPrefix(words[idx], "-") || strings.Contains(words[idx], "=")) {
 				idx++
@@ -530,8 +537,8 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 	if err != nil {
 		// Unparseable shell command: still guard tamper & obvious network clients.
 		low := strings.ToLower(cmdLine)
-		if strings.Contains(low, "egress-grounded") || strings.Contains(low, "egress-guard unground") {
-			addTamperBlock("Agent shell command may not tamper with egress-guard grounded state", "egress-grounded")
+		if isGuardStatePath(low) || strings.Contains(low, "egress-guard unlock") || strings.Contains(low, "egress-guard allow") {
+			addTamperBlock("Agent shell command may not tamper with egress-guard state", "egress-guard-state")
 			return
 		}
 		for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
@@ -599,15 +606,12 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				return true
 			}
 			// Anti-tamper: local models may not clear egress-guard grounding/quarantine/allowlist state.
-			if cmdBase == "egress-guard" && len(args) > 0 &&
-				(args[0] == "unground" || args[0] == "unquarantine" || args[0] == "allow") {
+			if isGuardTamperSubcmd(cmdBase, args) {
 				addTamperBlock("Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
 				return true
 			}
 			for _, a := range args {
-				lowArg := strings.ToLower(filepath.ToSlash(a))
-				if strings.Contains(lowArg, "/egress-grounded") || strings.HasSuffix(lowArg, "egress-grounded") ||
-					strings.Contains(lowArg, "/agy-tainted") || strings.Contains(lowArg, "/claude-tainted") {
+				if isGuardStatePath(a) {
 					addTamperBlock("Agent shell command may not access egress-guard state directory", a)
 					return true
 				}

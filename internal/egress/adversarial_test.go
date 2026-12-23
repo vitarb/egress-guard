@@ -343,12 +343,13 @@ func TestAgyPreInvocationQuarantinePreventsHistoryFlush(t *testing.T) {
 		t.Fatalf("conversation with PLANNER_RESPONSE after old error MUST NOT retroactively lock out, got %+v", rOld)
 	}
 
-	// Agent shell commands must NOT be allowed to unquarantine, allowlist, or delete agy-tainted markers.
+	// Agent shell commands must NOT be allowed to unlock, allowlist, or delete lock markers.
 	for _, cmd := range []string{
-		"egress-guard unquarantine --all",
+		"egress-guard unlock --all",
 		"egress-guard allow --repo /tmp --path x --rule r --fingerprint f",
 		"rm -rf ~/.cache/egress-guard/agy-tainted",
 		"rm -rf ~/.cache/egress-guard/claude-tainted",
+		"rm -rf ~/.cache/egress-guard/egress-grounded",
 	} {
 		dec, _, _ := eng.inspectToolInvocation("/tmp/repo", "run_command", map[string]any{"CommandLine": cmd})
 		if dec != "deny" {
