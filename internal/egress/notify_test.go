@@ -9,6 +9,42 @@ import (
 	"time"
 )
 
+func TestConfirmationsAreNotBlocks(t *testing.T) {
+	eng := NewEngine(testConfig(t))
+	cwd := t.TempDir()
+	codex := func(command string) string {
+		t.Helper()
+		raw, _ := json.Marshal(map[string]any{
+			"hook_event_name": "PreToolUse", "cwd": cwd, "tool_name": "Bash",
+			"tool_input": map[string]string{"command": command},
+		})
+		out, err := eng.HandleCodexHook(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(out)
+	}
+	for range 3 {
+		if out := codex("ls ~/.config/gh/"); out != "{}" {
+			t.Fatalf("unexpected Codex decision: %s", out)
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"hookEventName": "PreToolUse", "cwd": cwd,
+			"toolCall": map[string]any{"name": "run_command", "args": map[string]string{"CommandLine": "ls ~/.config/gh/"}},
+		})
+		if out, err := eng.HandleAgyHook(raw); err != nil || !strings.Contains(string(out), `"decision":"force_ask"`) {
+			t.Fatalf("expected Agy confirmation, got %s, %v", out, err)
+		}
+	}
+	if out := codex("cat ~/.config/gh/hosts.yml"); !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("credential access must still be denied: %s", out)
+	}
+	events, err := eng.ReadRecentEvents(20)
+	if err != nil || len(events) != 1 || events[0].Decision != "deny" || events[0].RepeatCount != 1 || events[0].Urgency != "normal" {
+		t.Fatalf("expected just the first true denial, got %v, %v", events, err)
+	}
+}
+
 func waitForLineCount(t *testing.T, path string, want int, timeout time.Duration) []string {
 	t.Helper()
 	deadline := time.Now().Add(timeout)

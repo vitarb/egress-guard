@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -444,8 +445,8 @@ func (e *Engine) inspectUnsentAgyTranscript(transcriptPath, cwd string) (bool, s
 }
 
 var (
-	// Ambiguous sensitive directories that warrant interactive force_ask in Antigravity.
-	reAmbiguousConfigAccess = regexp.MustCompile(`(?i)(?:~/.config/|/\.config/(?:gh|opencode|egress-guard)|~/.aws/|~/.ssh/|~/.kube/)`)
+	// Match complete directory names the same way after ~, $HOME or an absolute home path.
+	reAmbiguousConfigAccess = regexp.MustCompile(`(?i)/\.(?:aws|ssh|kube|config/(?:gh|opencode|egress-guard|gcloud|rclone|swarm|solana))(?:/|$)`)
 
 	// Inline interpreter file/archive-open patterns (python -c, node -e, ruby -e, perl -e, php -r).
 	reInlineCodeFileAccess = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path|ZipFile|PdfReader)\s*\(\s*['"]([^'"]+)['"]`)
@@ -673,7 +674,7 @@ func expandSimpleBraces(s string) []string {
 	return out
 }
 
-// evalShellWord reconstructs an unquoted shell word (evaluating quotes like `.e''nv` -> `.env`,
+// evalShellWord reconstructs an unquoted shell word (evaluating quotes like `.e""nv` -> `.env`,
 // preserving variable names like `$HOME`, and surfacing literal words inside command substitutions
 // such as `cat $(echo .env)`).
 func evalShellWord(w *syntax.Word) string {
@@ -752,6 +753,84 @@ func matchesSensitiveGlob(arg string, extraGlobs []string) (bool, string) {
 	return false, ""
 }
 
+// A basename probe can match a hypothetical credential (e.g. *app* matches
+// application_default_credentials.json). Only replace that probe with actual
+// paths for a bounded, unambiguous expansion. Partial reads and missing
+// matches keep the original denial.
+func concreteGlobMatches(ctx context.Context, cwd, arg string) []string {
+	dir, pattern := filepath.Split(arg)
+	if strings.ContainsAny(dir, "*?[") || strings.ContainsAny(arg, "$\\") ||
+		strings.Contains(dir, "../") || strings.Contains(arg, "**") || pattern == "*" {
+		return nil
+	}
+	parent := filepath.Clean(expandUserPath(dir))
+	relative := !filepath.IsAbs(parent)
+	if relative {
+		if !filepath.IsAbs(cwd) || strings.HasPrefix(arg, "~") {
+			return nil
+		}
+		// The workspace itself may be an alias. Don't follow additional
+		// symlinks in a relative glob's directory below that workspace.
+		root, err := filepath.EvalSymlinks(cwd)
+		if err != nil {
+			return nil
+		}
+		parent = filepath.Join(root, parent)
+	}
+	real, err := filepath.EvalSymlinks(parent)
+	if err != nil || (relative && real != parent) {
+		return nil
+	}
+	if relative {
+		parent = filepath.Join(cwd, dir)
+	}
+	info, err := os.Stat(real)
+	if err != nil || !info.IsDir() {
+		return nil
+	}
+	// A search can read a matched directory recursively. Share one entry
+	// budget across the parent and every matched subtree.
+	remaining := 4096
+	dirs := []string{""}
+	var matches []string
+	for len(dirs) > 0 {
+		if ctx.Err() != nil {
+			return nil
+		}
+		sub := dirs[0]
+		dirs = dirs[1:]
+		f, err := os.Open(filepath.Join(real, sub))
+		if err != nil {
+			return nil
+		}
+		entries, err := f.ReadDir(remaining + 1)
+		f.Close()
+		if (err != nil && err != io.EOF) || len(entries) > remaining {
+			return nil
+		}
+		remaining -= len(entries)
+		for _, entry := range entries {
+			if sub == "" {
+				if ok, _ := filepath.Match(pattern, entry.Name()); !ok {
+					continue
+				}
+			}
+			rel := filepath.Join(sub, entry.Name())
+			if entry.IsDir() {
+				dirs = append(dirs, rel)
+			} else if !entry.Type().IsRegular() {
+				return nil
+			}
+			// Apply path policy to both the alias and its target.
+			if real != parent {
+				matches = append(matches, filepath.Join(real, rel))
+			}
+			matches = append(matches, filepath.Join(parent, rel))
+		}
+	}
+	return matches
+}
+
 func isURLString(s string) bool {
 	low := strings.ToLower(strings.TrimSpace(s))
 	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") ||
@@ -767,6 +846,23 @@ func isMessageOnlyFlag(cmdBase, prevFlag string) bool {
 		return prevFlag == "-e" || prevFlag == "--regexp"
 	case "echo", "printf":
 		return true
+	}
+	return false
+}
+
+// Functions and loops can execute a glob after a directory change that appears
+// later in the syntax tree. Check the whole program before resolving any glob.
+func shellMayChangeDir(prog *syntax.File) bool {
+	for node := range syntax.Preorder(prog) {
+		call, ok := node.(*syntax.CallExpr)
+		if !ok {
+			continue
+		}
+		cmd, _ := unwrapShellPrefixes(call.Args, true)
+		switch cmd {
+		case "cd", "pushd", "popd", "source", ".", "eval":
+			return true
+		}
 	}
 	return false
 }
@@ -799,7 +895,29 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		})
 	}
 
-	checkFileArg := func(rawArg string, checkContainers bool) {
+	checkPath := func(path string, checkContainers bool) {
+		if isGuardStatePath(path) {
+			addShellBlock("shell.guard-tamper", "Agent shell command may not access egress-guard state", path)
+			return
+		}
+		resolved := resolveHookPath(cwd, path)
+		if resolved == "" {
+			return
+		}
+		if pf := e.ScanPathOnly(cwd, resolved, "", ProfileCloudSession); len(pf) > 0 {
+			*blocked = append(*blocked, pf...)
+			return
+		}
+		if checkContainers {
+			e.inspectContainerOrMediaFile(ctx, cwd, resolved, true, dedup, blocked, incomplete, incompleteReason)
+		}
+		if reAmbiguousConfigAccess.MatchString(resolved) {
+			*ambiguous = true
+			*ambiguousReason = "Access to sensitive config directory requires explicit confirmation."
+		}
+	}
+
+	checkFileArg := func(rawArg string, checkContainers, expandGlob bool) {
 		rawArg = strings.TrimSpace(rawArg)
 		if rawArg == "" || isURLString(rawArg) {
 			return
@@ -811,28 +929,28 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			}
 		}
 		for _, expanded := range expandSimpleBraces(rawArg) {
-			if isGuardStatePath(expanded) {
-				addShellBlock("shell.guard-tamper", "Agent shell command may not access egress-guard state", expanded)
-				return
-			}
-			if gm, gdesc := matchesSensitiveGlob(expanded, e.Cfg.Policy.ExtraSensitiveFileGlobs); gm {
-				addShellBlock("shell.sensitive-glob", gdesc, expanded)
-				return
-			}
-			resolved := resolveHookPath(cwd, expanded)
-			if resolved == "" {
+			sensitive, desc := matchesSensitiveGlob(expanded, e.Cfg.Policy.ExtraSensitiveFileGlobs)
+			if !sensitive {
+				checkPath(expanded, checkContainers)
 				continue
 			}
-			if pf := e.ScanPathOnly(cwd, resolved, "", ProfileCloudSession); len(pf) > 0 {
-				*blocked = append(*blocked, pf...)
+			var paths []string
+			if expandGlob && expanded == rawArg {
+				paths = concreteGlobMatches(ctx, cwd, expanded)
+			}
+			if len(paths) == 0 {
+				addShellBlock("shell.sensitive-glob", desc, expanded)
 				return
 			}
-			if checkContainers {
-				e.inspectContainerOrMediaFile(ctx, cwd, resolved, true, dedup, blocked, incomplete, incompleteReason)
-			}
-			if reAmbiguousConfigAccess.MatchString(resolved) {
-				*ambiguous = true
-				*ambiguousReason = "Access to sensitive config directory requires explicit confirmation."
+			for _, path := range paths {
+				if ctx.Err() != nil {
+					addShellBlock("shell.sensitive-glob", desc, expanded)
+					return
+				}
+				checkPath(path, checkContainers)
+				if len(*blocked) > 0 {
+					return
+				}
 			}
 		}
 	}
@@ -847,13 +965,14 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		return
 	}
 
+	resolveRelativeGlobs := depth == 0 && strings.ContainsAny(cmdLine, "*?[") && !shellMayChangeDir(prog)
 	syntax.Walk(prog, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.Redirect:
 			if n.Word != nil {
 				// Only inspect container contents on input redirects (< / <>), never output redirects (> / >>).
 				isInputRedir := n.Op == syntax.RdrIn || n.Op == syntax.RdrInOut
-				checkFileArg(evalShellWord(n.Word), isInputRedir)
+				checkFileArg(evalShellWord(n.Word), isInputRedir, false)
 			}
 			if n.Hdoc != nil {
 				return false
@@ -909,7 +1028,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 					syntax.Walk(n.X, func(sub syntax.Node) bool {
 						if ce, ok := sub.(*syntax.CallExpr); ok && len(ce.Args) >= 2 {
 							c0 := strings.ToLower(filepath.Base(evalShellWord(ce.Args[0])))
-							if c0 == "echo" || c0 == "printf" {
+							if c0 == "echo" || c0 == "printf" || c0 == "find" {
 								startIdx := 1
 								if c0 == "printf" && len(ce.Args) >= 3 && strings.Contains(evalShellWord(ce.Args[1]), "%") {
 									startIdx = 2
@@ -917,7 +1036,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 								for _, a := range ce.Args[startIdx:] {
 									wStr := evalShellWord(a)
 									if !strings.HasPrefix(wStr, "-") {
-										checkFileArg(wStr, true)
+										checkFileArg(wStr, true, false)
 									}
 								}
 							}
@@ -935,7 +1054,6 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 			if cmdBase == "" {
 				return true
 			}
-
 			// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
 			if cmdBase == "eval" && len(args) > 0 {
 				e.inspectShellCommandDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, ambiguous, ambiguousReason)
@@ -1004,7 +1122,7 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 						}
 						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
 							if len(m) >= 2 {
-								checkFileArg(m[1], true)
+								checkFileArg(m[1], true, false)
 							}
 						}
 					}
@@ -1031,6 +1149,9 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 				return true
 			}
 
+			findNames := cmdBase == "find" && !slices.ContainsFunc(args, func(s string) bool {
+				return strings.HasPrefix(s, "-exec") || strings.HasPrefix(s, "-ok") || s == "-delete"
+			})
 			prevFlag := ""
 			for i, a := range args {
 				if strings.HasPrefix(a, "-") && !strings.Contains(a, "=") {
@@ -1041,12 +1162,20 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 					prevFlag = ""
 					continue
 				}
+				word := n.Args[len(n.Args)-len(args)+i]
+				// A quoted find pattern only filters names. The pipe check above
+				// handles names forwarded to xargs or parallel as file operands.
+				if findNames && (prevFlag == "-name" || prevFlag == "-iname") && word.Lit() == "" && strings.ContainsAny(a, "*?[") {
+					prevFlag = ""
+					continue
+				}
 				if isMessageOnlyFlag(cmdBase, prevFlag) {
 					prevFlag = ""
 					continue
 				}
 				prevFlag = ""
-				checkFileArg(a, isContainerReadingCmd(cmdBase))
+				knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(a) || strings.HasPrefix(a, "~/")
+				checkFileArg(a, isContainerReadingCmd(cmdBase), knownDir && word.Lit() == a)
 			}
 		}
 		return true
@@ -1213,9 +1342,6 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		decision, reason, _ := e.inspectAndEnforceHarnessTool("Antigravity", "PreToolUse", payload.ConversationID, payload.CWD, payload.ToolCall.Name, payload.ToolCall.Args, false)
 		if decision == "allow" {
 			return json.Marshal(map[string]any{"decision": "allow"})
-		}
-		if decision == "incomplete" {
-			decision = "force_ask"
 		}
 		return json.Marshal(map[string]any{
 			"decision": decision,

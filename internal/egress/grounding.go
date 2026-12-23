@@ -653,16 +653,19 @@ func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cw
 		}
 	}
 	decision, reason, findings := e.inspectToolInvocationOpts(cwd, toolName, args, outbound)
-	if decision == "allow" {
-		return "allow", "", nil
+	// Agy asks the operator when media inspection is incomplete. Other
+	// harnesses deny it. A confirmation is never a block or a retry.
+	if decision == "incomplete" && harnessLabel == "Antigravity" {
+		decision = "force_ask"
+	}
+	if decision == "allow" || decision == "force_ask" {
+		return decision, reason, findings
 	}
 	fb := "policy.block"
 	notifyDecision := decision
 	if decision == "incomplete" {
 		fb = "media.incomplete"
 		notifyDecision = "deny"
-	} else if decision == "force_ask" {
-		fb = "policy.sensitive-dir"
 	}
 	if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
 		e.GroundSessionEgressDetailed(harnessLabel, sessionID, "tripwire", toolName, summarizeRuleList(findings), cwd)

@@ -263,7 +263,7 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
   - **Quarantined** (Antigravity / Claude Code): locks the next cloud turn when unsent transcript history still holds a blocked prompt or leaked output (start `/new` or `/clear`).
   - **Grounded** (`taint_on_ingest = true`, `ground_on_tripwire = true`): grounds outbound network tools (`websearch`, `webfetch`, cloud `subagent`, remote MCPs, outbound `curl`/`scp`/`gh`) after a local session reads sensitive data or any session trips an outbound block, while local tools keep working normally.
   - Inspect or clear either lock in one command: `egress-guard unlock` (or `--json`), `egress-guard unlock [--harness NAME] [--mode quarantined|grounded] <session-id>`, or `egress-guard unlock --all`.
-- Inspect recent blocked events: `egress-guard events [-n 20] [--json] [--clear]`.
+- Inspect recent blocks with `egress-guard events [-n 20] [--json] [--clear]`. Confirmation prompts stay in the harness and do not count toward retry alerts. For example, Antigravity can ask before opening an image that could not be scanned. Codex denies that read and records a block.
 
 ### Desktop Notifications & Linux System Tray (Optional)
 

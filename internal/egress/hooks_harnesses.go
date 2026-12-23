@@ -238,17 +238,12 @@ func (e *Engine) HandleCursorHook(raw []byte) ([]byte, error) {
 			args["files"] = paths
 		}
 		if len(args) > 0 {
-			decision, reason, findings := e.inspectToolInvocation(cwd, "read_file", args)
+			decision, reason, _ := e.inspectAndEnforceHarnessTool("Cursor", "beforeReadFile", payload.ConversationID, cwd, "read_file", args, false)
 			if decision != "allow" {
 				perm := "deny"
-				fb := "policy.block"
-				if decision == "incomplete" {
-					fb = "media.incomplete"
-				} else if decision == "force_ask" {
+				if decision == "force_ask" {
 					perm = "ask"
-					fb = "policy.sensitive-dir"
 				}
-				e.RecordAndNotify("Cursor", "beforeReadFile", perm, cwd, "read_file", findings, fb)
 				return json.Marshal(map[string]any{
 					"permission":   perm,
 					"userMessage":  reason,

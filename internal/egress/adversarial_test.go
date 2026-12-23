@@ -79,6 +79,111 @@ func TestAdversarialScannerAndEncodingEvasion(t *testing.T) {
 	}
 }
 
+func TestConfigDirectoryDecisions(t *testing.T) {
+	eng := NewEngine(testConfig(t))
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	for _, root := range []string{"~", "$HOME", home} {
+		for path, want := range map[string]string{
+			".config/local-model": "allow", ".config/opencomputer": "allow",
+			".config/ghostty": "allow", ".config/gh-pages": "allow",
+			".config/gh": "force_ask", ".config/swarm/": "force_ask",
+			".config/gcloud": "force_ask", ".config/rclone": "force_ask",
+			".config/gh/hosts.yml": "deny", ".aws/credentials": "deny",
+		} {
+			full := root + "/" + path
+			for tool, args := range map[string]map[string]any{
+				"Bash":      {"command": "ls " + full},
+				"read_file": {"path": full},
+			} {
+				if got, _, _ := eng.inspectToolInvocation("/tmp", tool, args); got != want {
+					t.Errorf("%s %s: got %s, want %s", tool, full, got, want)
+				}
+			}
+		}
+	}
+}
+
+func TestShellGlobUsesActualMatches(t *testing.T) {
+	eng := NewEngine(testConfig(t))
+	cwd := t.TempDir()
+	dir := filepath.Join(cwd, "tests")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check := func(cmd, want string) {
+		t.Helper()
+		got, reason, _ := eng.inspectToolInvocation(cwd, "Bash", map[string]any{"command": cmd})
+		if got != want {
+			t.Errorf("%q: got %s (%s), want %s", cmd, got, reason, want)
+		}
+	}
+	const search = "rg -n 'launch|stop|survive' tests/launch* tests/daily.py tests/*app* tests/native*"
+	check(search, "deny") // No concrete matches, keep the conservative rule.
+	if err := os.WriteFile(filepath.Join(dir, "eval_app.py"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(search, "allow")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.Symlink(cwd, filepath.Join(home, "projects")); err != nil {
+		t.Fatal(err)
+	}
+	cwd = filepath.Join(home, "projects")
+	for _, cmd := range []string{search, search + " | head -20", search + " && echo ok", "pwd; " + search, "false || " + search} {
+		check(cmd, "allow")
+	}
+	if err := os.Symlink(dir, filepath.Join(home, "linked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(home, filepath.Join(cwd, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	check("rg launch outside/linked/*app*", "deny")
+	list := "pwd; ls " + dir + "/*app* ~/projects/tests/*app*"
+	check(list, "allow")
+	check("find tests -maxdepth 1 -iname '*app*' -print", "allow")
+	check("find tests -iname '*app*' -exec cat {} +", "deny")
+	check("find tests -name '*app*' -print0 | xargs -0 cat", "deny")
+	check("cd elsewhere && cat tests/*app*", "deny")
+	check("pushd elsewhere; cat tests/*app*", "deny")
+	// A function body can run later, and a loop can revisit an earlier glob.
+	check("f() { rg launch tests/*app*; }; f", "allow")
+	check("f() { rg launch tests/*app*; }; builtin cd elsewhere; f", "deny")
+	check("for i in 1 2; do rg launch tests/*app*; cd elsewhere; done", "deny")
+	check("cd elsewhere; rg launch "+dir+"/*app*", "allow")
+	check("cat tests/.en?", "deny")
+	appDir := filepath.Join(dir, "app")
+	if err := os.Mkdir(appDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(search, "allow")
+	nested := filepath.Join(appDir, ".env")
+	if err := os.WriteFile(nested, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(search, "deny")
+	if err := os.Remove(nested); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"application_default_credentials.json", "app.key"} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(search, "deny")
+		check(search+" | head -20", "deny")
+		check(list, "deny")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("eval_app.py", filepath.Join(dir, "app-link")); err != nil {
+		t.Fatal(err)
+	}
+	check(search, "deny")
+}
+
 func TestAdversarialShellASTAndZeroFP(t *testing.T) {
 	cfg := testConfig(t)
 	eng := NewEngine(cfg)

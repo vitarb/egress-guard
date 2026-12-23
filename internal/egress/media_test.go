@@ -308,6 +308,9 @@ func TestMediaHelperContractSymlinkEscapeAndUploadHooks(t *testing.T) {
 	if agyResp["decision"] != "force_ask" {
 		t.Fatalf("AgY sensitive-dir unconfigured image expected force_ask, got %+v", agyResp)
 	}
+	if events, err := engNoHelper.ReadRecentEvents(1); err != nil || len(events) != 0 {
+		t.Fatalf("AgY confirmation was logged as a denial: %v, %v", events, err)
+	}
 
 	// 2. Mock warm UDS helper: verifies OCR block, QR block, curl upload block, DOCX embedded image, and scanned PDF!
 	sock := startMockMediaUDS(t, func(req mediaExtractRequest) mediaExtractResponse {
