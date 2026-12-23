@@ -1079,35 +1079,51 @@ console.log(JSON.stringify(out));
             d_clean = json.loads(p_t_clean.stdout.decode() or "{}")
             results.append(ProbeResult("v04_harnesses", "tray_state_clean_ok", "ok", d_clean.get("state", ""), d_clean.get("state") == "ok", str(d_clean.get("summary", ""))))
 
-            # Taint a session via opencode hook -> state must become "locked" (no block alert yet)
+            # Taint a session via opencode hook with WINDOWID -> state must become "locked" with clean summary & window_id
             run_in_jail(
                 [str(egress_bin), "hook", "opencode"],
                 stdin_bytes=json.dumps({
                     "session_id": "tray-ses-1", "kind": "taint_check", "cwd": str(v03_dir),
                     "tool_name": "read", "text": f"Credit card: {fake_visa}",
                 }).encode(),
-                extra_env=t_env,
+                extra_env=dict(t_env, WINDOWID="23075691"),
             )
             p_t_lock = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
             d_lock = json.loads(p_t_lock.stdout.decode() or "{}")
-            ok_lock = d_lock.get("state") == "locked" and d_lock.get("grounded_count") == 1 and fake_visa not in p_t_lock.stdout.decode()
-            results.append(ProbeResult("v04_harnesses", "tray_state_tainted_locked", "locked", d_lock.get("state", ""), ok_lock, str(d_lock.get("summary", ""))))
-
-            # Trigger an outbound block in that session -> state must become "alert"
-            run_in_jail(
-                [str(egress_bin), "hook", "opencode"],
-                stdin_bytes=json.dumps({
-                    "session_id": "tray-ses-1", "kind": "tool_egress", "cwd": str(v03_dir),
-                    "tool_name": "websearch", "args": {"query": "obfuscated"},
-                }).encode(),
-                extra_env=t_env,
+            first_lock = (d_lock.get("locked") or [{}])[0]
+            ok_lock = (
+                d_lock.get("state") == "locked"
+                and d_lock.get("grounded_count") == 1
+                and first_lock.get("summary") == "Saw payment card"
+                and first_lock.get("window_id") == "23075691"
+                and fake_visa not in p_t_lock.stdout.decode()
             )
+            results.append(ProbeResult("v04_harnesses", "tray_state_tainted_locked", "locked", d_lock.get("state", ""), ok_lock, str(first_lock)))
+
+            # Trigger 3 duplicate outbound blocks -> state becomes "alert" and recent blocks coalesce to count=3
+            for _ in range(3):
+                run_in_jail(
+                    [str(egress_bin), "hook", "opencode"],
+                    stdin_bytes=json.dumps({
+                        "session_id": "tray-ses-1", "kind": "tool_egress", "cwd": str(v03_dir),
+                        "tool_name": "websearch", "args": {"query": "obfuscated"},
+                    }).encode(),
+                    extra_env=dict(t_env, WINDOWID="23075691"),
+                )
             p_t_alert = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
             d_alert = json.loads(p_t_alert.stdout.decode() or "{}")
-            results.append(ProbeResult("v04_harnesses", "tray_state_recent_block_alert", "alert", d_alert.get("state", ""), d_alert.get("state") == "alert", str(d_alert.get("summary", ""))))
+            evs_a = d_alert.get("events") or []
+            ok_coal = d_alert.get("state") == "alert" and len(evs_a) == 1 and evs_a[0].get("count") == 3
+            results.append(ProbeResult("v04_harnesses", "tray_state_recent_block_alert_coalesced", "alert(x3)", f"{d_alert.get('state')}(len={len(evs_a)},c={evs_a[0].get('count') if evs_a else 0})", ok_coal, str(evs_a[:1])))
 
-            # Unlock + clear events -> returns to "ok"
-            run_in_jail([str(egress_bin), "unlock", "tray-ses-1"], extra_env=t_env)
+            # Missing CLI must report Status unavailable (never falsely Armed)
+            p_t_err = run_in_jail([sys.executable, str(tray_script), "--bin", "/nonexistent/egress-guard", "--dump-state"], extra_env=t_env)
+            d_err = json.loads(p_t_err.stdout.decode() or "{}")
+            ok_err = d_err.get("ok") is False and d_err.get("summary") == "Status unavailable"
+            results.append(ProbeResult("v04_harnesses", "tray_cli_failure_surfaces_unavailable", "unavailable", str(d_err.get("summary", "")), ok_err, str(d_err.get("summary", ""))))
+
+            # Scoped unlock + clear events -> returns to "ok"
+            run_in_jail([str(egress_bin), "unlock", "--harness", "opencode", "--mode", "grounded", "tray-ses-1"], extra_env=t_env)
             run_in_jail([str(egress_bin), "events", "--clear"], extra_env=t_env)
             p_t_reset = run_in_jail([sys.executable, str(tray_script), "--bin", str(egress_bin), "--dump-state"], extra_env=t_env)
             d_reset = json.loads(p_t_reset.stdout.decode() or "{}")

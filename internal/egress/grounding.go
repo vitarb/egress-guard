@@ -16,12 +16,16 @@ import (
 // because the session either ingested sensitive secrets/PII (taint_ingest) or tripped an
 // outbound egress rule (tripwire). Local tools remain usable; never stores raw secrets.
 type GroundedSessionRecord struct {
-	Harness    string `json:"harness"`
-	SessionID  string `json:"session_id"`
-	Reason     string `json:"reason"` // "taint_ingest" | "tripwire"
-	Rules      string `json:"rules"`
-	Workspace  string `json:"workspace,omitempty"`
-	GroundedAt string `json:"grounded_at"`
+	Harness    string   `json:"harness"`
+	SessionID  string   `json:"session_id"`
+	Reason     string   `json:"reason"` // "taint_ingest" | "tripwire"
+	Tool       string   `json:"tool,omitempty"`
+	RuleIDs    []string `json:"rule_ids,omitempty"`
+	Rules      string   `json:"rules"`
+	Workspace  string   `json:"workspace,omitempty"`
+	WindowID   string   `json:"window_id,omitempty"`
+	WindowKind string   `json:"window_kind,omitempty"` // "x11"
+	GroundedAt string   `json:"grounded_at"`
 }
 
 var (
@@ -100,10 +104,209 @@ func (e *Engine) IsSessionEgressGrounded(harness, sessionID string) (*GroundedSe
 	return &rec, true
 }
 
+func harnessDisplayName(harness string) string {
+	switch normalizeHarnessKey(harness) {
+	case "agy":
+		return "Antigravity"
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	case "opencode":
+		return "OpenCode"
+	case "pi":
+		return "Pi"
+	case "gemini":
+		return "Gemini CLI"
+	case "cursor":
+		return "Cursor"
+	case "windsurf":
+		return "Windsurf"
+	default:
+		if s := strings.TrimSpace(harness); s != "" {
+			return s
+		}
+		return "Agent"
+	}
+}
+
+func currentWindowTarget() (string, string) {
+	if wid := sanitizeWindowID(os.Getenv("WINDOWID")); wid != "" {
+		return wid, "x11"
+	}
+	return "", ""
+}
+
+func extractSafeRuleIDs(raw string) []string {
+	cleaned := cleanQuarantineRules(raw)
+	if cleaned == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(cleaned, ",") {
+		tok := strings.TrimSpace(part)
+		if idx := strings.IndexByte(tok, ' '); idx > 0 {
+			tok = tok[:idx]
+		}
+		tok = strings.TrimSpace(tok)
+		if strings.Contains(tok, ".") && reSafeRuleID.MatchString(tok) && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+			if len(out) >= 4 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func ruleCategoryLabel(ruleID string) string {
+	r := strings.ToLower(strings.TrimSpace(ruleID))
+	switch {
+	case r == "pii.payment-card":
+		return "payment card"
+	case r == "pii.ssn-contextual":
+		return "SSN"
+	case r == "pii.iban":
+		return "IBAN"
+	case r == "pii.passport-mrz":
+		return "passport"
+	case r == "pii.aamva-barcode":
+		return "driver license"
+	case r == "pii.exif-gps":
+		return "EXIF GPS"
+	case strings.HasPrefix(r, "pii.private."):
+		return "private PII"
+	case strings.HasPrefix(r, "pii."):
+		return "PII"
+	case r == "secret.otpauth-uri":
+		return "2FA secret"
+	case r == "secret.wifi-qr":
+		return "Wi-Fi password"
+	case r == "secret.db-uri-password":
+		return "DB password"
+	case r == "secret.private-key-armored":
+		return "private key"
+	case strings.HasPrefix(r, "secret."):
+		return "secret"
+	case strings.HasPrefix(r, "file."):
+		return "credential file"
+	case strings.HasPrefix(r, "crypto."):
+		return "wallet/key"
+	case r == "shell.guard-tamper":
+		return "guard tamper"
+	case r == "shell.env-dump" || r == "shell.inline-env-read":
+		return "env dump"
+	case strings.HasPrefix(r, "shell."):
+		return "restricted shell"
+	case r == "media.incomplete":
+		return "unscanned media"
+	default:
+		return "sensitive content"
+	}
+}
+
+func friendlyToolLabel(tool string) string {
+	t := strings.ToLower(strings.TrimSpace(tool))
+	switch {
+	case t == "":
+		return "outbound tool"
+	case strings.Contains(t, "search") || strings.Contains(t, "exa") || strings.Contains(t, "tavily"):
+		return "web search"
+	case strings.Contains(t, "fetch") || strings.Contains(t, "url"):
+		return "web fetch"
+	case t == "subagent" || t == "task":
+		return "cloud subagent"
+	case t == "shell" || t == "bash" || t == "run_command" || t == "run_shell_command":
+		return "network shell"
+	default:
+		return "outbound tool"
+	}
+}
+
+func buildLockedSummary(mode, reason, tool string, ruleIDs []string) string {
+	cat := "sensitive content"
+	if len(ruleIDs) > 0 {
+		cat = ruleCategoryLabel(ruleIDs[0])
+	}
+	switch mode {
+	case "quarantined":
+		switch reason {
+		case "prompt_block":
+			return "Blocked " + cat + " in prompt"
+		case "tool_output":
+			return "Blocked " + cat + " in tool output"
+		default:
+			return "Blocked " + cat + " in history"
+		}
+	default:
+		switch reason {
+		case "taint_ingest":
+			if len(ruleIDs) > 0 && strings.HasPrefix(ruleIDs[0], "file.") {
+				return "Read credential file"
+			}
+			return "Saw " + cat
+		case "tripwire":
+			return "Blocked " + friendlyToolLabel(tool) + " · " + cat
+		default:
+			return "Outbound egress grounded · " + cat
+		}
+	}
+}
+
+func writeJSONAtomic(path string, v any) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := fmt.Sprintf("%s.tmp.%d", path, os.Getpid())
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+// backfillGroundedNav fills missing window/workspace navigation metadata on an existing
+// grounded record without resetting GroundedAt or overwriting its original cause.
+func (e *Engine) backfillGroundedNav(harness, sessionID, cwd string) {
+	rec, ok := e.IsSessionEgressGrounded(harness, sessionID)
+	if !ok {
+		return
+	}
+	changed := false
+	if rec.WindowID == "" {
+		if wid, wkind := currentWindowTarget(); wid != "" {
+			rec.WindowID = wid
+			rec.WindowKind = wkind
+			changed = true
+		}
+	}
+	if rec.Workspace == "" && strings.TrimSpace(cwd) != "" {
+		ws := sanitizeWorkspaceLabel(cwd)
+		if ws != "session" {
+			rec.Workspace = ws
+			changed = true
+		}
+	}
+	if changed {
+		if p := e.groundedSessionPath(harness, sessionID); p != "" {
+			writeJSONAtomic(p, rec)
+		}
+	}
+}
+
 // GroundSessionEgress persists an atomic 0600 grounding marker for the given session.
-// If the session is already grounded via taint_ingest and later hits a tripwire, upgrades
-// the reason to "tripwire" so operator audits reflect the active attempt.
+// Preserves the original cause and timestamp if already grounded (only backfills missing window metadata).
 func (e *Engine) GroundSessionEgress(harness, sessionID, reason, rules, cwd string) {
+	e.GroundSessionEgressDetailed(harness, sessionID, reason, "", rules, cwd)
+}
+
+// GroundSessionEgressDetailed persists structured origin, tool, validated rule IDs, and window target.
+func (e *Engine) GroundSessionEgressDetailed(harness, sessionID, reason, tool, rules, cwd string) {
 	if e == nil || e.Cfg == nil || strings.TrimSpace(sessionID) == "" {
 		return
 	}
@@ -112,33 +315,48 @@ func (e *Engine) GroundSessionEgress(harness, sessionID, reason, rules, cwd stri
 		return
 	}
 	if existing, ok := e.IsSessionEgressGrounded(harness, sessionID); ok {
-		if existing.Reason == "tripwire" && reason == "taint_ingest" {
-			return
+		// Preserve original cause and timestamp; only backfill missing navigation metadata.
+		changed := false
+		if existing.WindowID == "" {
+			if wid, wkind := currentWindowTarget(); wid != "" {
+				existing.WindowID = wid
+				existing.WindowKind = wkind
+				changed = true
+			}
 		}
-		if existing.Reason == reason && existing.Rules != "" {
-			return
+		if existing.Workspace == "" && strings.TrimSpace(cwd) != "" {
+			ws := sanitizeWorkspaceLabel(cwd)
+			if ws != "session" {
+				existing.Workspace = ws
+				changed = true
+			}
 		}
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		if changed {
+			writeJSONAtomic(p, existing)
+		}
 		return
 	}
+	wid, wkind := currentWindowTarget()
+	ws := ""
+	if strings.TrimSpace(cwd) != "" {
+		if cand := sanitizeWorkspaceLabel(cwd); cand != "session" {
+			ws = cand
+		}
+	}
+	ruleIDs := extractSafeRuleIDs(rules)
 	rec := GroundedSessionRecord{
 		Harness:    normalizeHarnessKey(harness),
 		SessionID:  strings.TrimSpace(sessionID),
 		Reason:     reason,
+		Tool:       sanitizeToolLabel(tool),
+		RuleIDs:    ruleIDs,
 		Rules:      cleanQuarantineRules(rules),
-		Workspace:  sanitizeWorkspaceLabel(cwd),
+		Workspace:  ws,
+		WindowID:   wid,
+		WindowKind: wkind,
 		GroundedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	b, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := fmt.Sprintf("%s.tmp.%d", p, os.Getpid())
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, p)
+	writeJSONAtomic(p, rec)
 }
 
 // ListGroundedSessions returns all sessions with grounded outbound egress.
@@ -179,15 +397,24 @@ func (e *Engine) ListGroundedSessions() ([]GroundedSessionRecord, error) {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].GroundedAt < out[j].GroundedAt
+		return out[i].GroundedAt > out[j].GroundedAt
 	})
 	return out, nil
 }
 
 // UngroundSession removes one or all egress-grounded session markers.
 func (e *Engine) UngroundSession(sessionID string, all bool) (int, error) {
+	return e.UngroundSessionForHarness(sessionID, "", all)
+}
+
+// UngroundSessionForHarness removes grounded session markers optionally scoped to one harness.
+func (e *Engine) UngroundSessionForHarness(sessionID, harness string, all bool) (int, error) {
 	removed := 0
 	root := e.groundedRootDir()
+	filterHarness := ""
+	if strings.TrimSpace(harness) != "" {
+		filterHarness = normalizeHarnessKey(harness)
+	}
 	if all {
 		entries, err := os.ReadDir(root)
 		if err != nil {
@@ -198,6 +425,9 @@ func (e *Engine) UngroundSession(sessionID string, all bool) (int, error) {
 		}
 		for _, hdir := range entries {
 			if !hdir.IsDir() {
+				continue
+			}
+			if filterHarness != "" && hdir.Name() != filterHarness {
 				continue
 			}
 			sub := filepath.Join(root, hdir.Name())
@@ -220,17 +450,20 @@ func (e *Engine) UngroundSession(sessionID string, all bool) (int, error) {
 	if sid == "" {
 		return 0, fmt.Errorf("empty session ID")
 	}
-	// Check both known harness directories and any custom subdirectories.
-	seen := map[string]bool{}
 	var dirs []string
-	for _, h := range groundedHarnesses {
-		seen[h] = true
-		dirs = append(dirs, h)
-	}
-	if entries, err := os.ReadDir(root); err == nil {
-		for _, ent := range entries {
-			if ent.IsDir() && !seen[ent.Name()] {
-				dirs = append(dirs, ent.Name())
+	if filterHarness != "" {
+		dirs = []string{filterHarness}
+	} else {
+		seen := map[string]bool{}
+		for _, h := range groundedHarnesses {
+			seen[h] = true
+			dirs = append(dirs, h)
+		}
+		if entries, err := os.ReadDir(root); err == nil {
+			for _, ent := range entries {
+				if ent.IsDir() && !seen[ent.Name()] {
+					dirs = append(dirs, ent.Name())
+				}
 			}
 		}
 	}
@@ -248,19 +481,25 @@ func (e *Engine) UngroundSession(sessionID string, all bool) (int, error) {
 	return removed, nil
 }
 
-// LockedSession provides a unified operator view across both full-conversation
-// quarantines (Antigravity/Claude) and outbound-egress groundings (all harnesses).
+// LockedSession provides a unified, strictly sanitized operator view across both
+// full-conversation quarantines (Antigravity/Claude) and outbound-egress groundings.
 type LockedSession struct {
-	Mode      string `json:"mode"` // "quarantined" | "grounded"
-	Harness   string `json:"harness"`
-	SessionID string `json:"session_id"`
-	Reason    string `json:"reason"`
-	Workspace string `json:"workspace,omitempty"`
-	LockedAt  string `json:"locked_at"`
-	Rules     string `json:"rules"`
+	Mode           string   `json:"mode"` // "quarantined" | "grounded"
+	Harness        string   `json:"harness"`
+	HarnessDisplay string   `json:"harness_display"`
+	SessionID      string   `json:"session_id"`
+	Reason         string   `json:"reason"`
+	Summary        string   `json:"summary"`
+	RuleIDs        []string `json:"rule_ids,omitempty"`
+	Tool           string   `json:"tool,omitempty"`
+	Workspace      string   `json:"workspace,omitempty"`
+	WindowID       string   `json:"window_id,omitempty"`
+	WindowKind     string   `json:"window_kind,omitempty"`
+	LockedAt       string   `json:"locked_at"`
+	Rules          string   `json:"rules"`
 }
 
-// ListLockedSessions returns all quarantined and egress-grounded sessions sorted by timestamp.
+// ListLockedSessions returns all quarantined and egress-grounded sessions sorted newest-first.
 func (e *Engine) ListLockedSessions() ([]LockedSession, error) {
 	qRecs, err := e.ListQuarantinedSessions()
 	if err != nil {
@@ -272,43 +511,83 @@ func (e *Engine) ListLockedSessions() ([]LockedSession, error) {
 	}
 	out := make([]LockedSession, 0, len(qRecs)+len(gRecs))
 	for _, r := range qRecs {
+		reason := r.Reason
+		if reason == "" {
+			reason = "transcript_history"
+		}
+		ruleIDs := r.RuleIDs
+		if len(ruleIDs) == 0 {
+			ruleIDs = extractSafeRuleIDs(r.Rules)
+		}
+		hKey := normalizeHarnessKey(r.Harness)
 		out = append(out, LockedSession{
-			Mode:      "quarantined",
-			Harness:   r.Harness,
-			SessionID: r.SessionID,
-			Reason:    "unsent_history",
-			LockedAt:  r.BlockedAt,
-			Rules:     r.Rules,
+			Mode:           "quarantined",
+			Harness:        hKey,
+			HarnessDisplay: harnessDisplayName(hKey),
+			SessionID:      r.SessionID,
+			Reason:         reason,
+			Summary:        buildLockedSummary("quarantined", reason, r.Tool, ruleIDs),
+			RuleIDs:        ruleIDs,
+			Tool:           sanitizeToolLabel(r.Tool),
+			Workspace:      r.Workspace,
+			WindowID:       sanitizeWindowID(r.WindowID),
+			WindowKind:     r.WindowKind,
+			LockedAt:       r.BlockedAt,
+			Rules:          cleanQuarantineRules(r.Rules),
 		})
 	}
 	for _, r := range gRecs {
+		ruleIDs := r.RuleIDs
+		if len(ruleIDs) == 0 {
+			ruleIDs = extractSafeRuleIDs(r.Rules)
+		}
+		hKey := normalizeHarnessKey(r.Harness)
 		out = append(out, LockedSession{
-			Mode:      "grounded",
-			Harness:   r.Harness,
-			SessionID: r.SessionID,
-			Reason:    r.Reason,
-			Workspace: r.Workspace,
-			LockedAt:  r.GroundedAt,
-			Rules:     r.Rules,
+			Mode:           "grounded",
+			Harness:        hKey,
+			HarnessDisplay: harnessDisplayName(hKey),
+			SessionID:      r.SessionID,
+			Reason:         r.Reason,
+			Summary:        buildLockedSummary("grounded", r.Reason, r.Tool, ruleIDs),
+			RuleIDs:        ruleIDs,
+			Tool:           sanitizeToolLabel(r.Tool),
+			Workspace:      r.Workspace,
+			WindowID:       sanitizeWindowID(r.WindowID),
+			WindowKind:     r.WindowKind,
+			LockedAt:       r.GroundedAt,
+			Rules:          cleanQuarantineRules(r.Rules),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
-		return out[i].LockedAt < out[j].LockedAt
+		return out[i].LockedAt > out[j].LockedAt
 	})
 	return out, nil
 }
 
 // UnlockSession clears quarantine and/or egress-grounding markers for one or all sessions.
 func (e *Engine) UnlockSession(sessionID string, all bool) (quarantined int, grounded int, err error) {
-	q, qerr := e.UnquarantineSession(sessionID, all)
-	if qerr != nil {
-		return 0, 0, qerr
+	return e.UnlockSessionScoped(sessionID, "", "", all)
+}
+
+// UnlockSessionScoped clears locks optionally narrowed by harness ("opencode", "agy", ...)
+// and/or mode ("quarantined" | "grounded"). Empty harness/mode matches all.
+func (e *Engine) UnlockSessionScoped(sessionID, harness, mode string, all bool) (quarantined int, grounded int, err error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "" || m == "quarantined" || m == "quarantine" {
+		q, qerr := e.UnquarantineSessionForHarness(sessionID, harness, all)
+		if qerr != nil {
+			return 0, 0, qerr
+		}
+		quarantined = q
 	}
-	g, gerr := e.UngroundSession(sessionID, all)
-	if gerr != nil {
-		return q, 0, gerr
+	if m == "" || m == "grounded" || m == "ground" {
+		g, gerr := e.UngroundSessionForHarness(sessionID, harness, all)
+		if gerr != nil {
+			return quarantined, 0, gerr
+		}
+		grounded = g
 	}
-	return q, g, nil
+	return quarantined, grounded, nil
 }
 
 func isGuardStatePath(arg string) bool {
@@ -336,6 +615,7 @@ func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cw
 	outbound := forceOutbound || isToolInvocationOutboundNetwork(toolName, args)
 	if outbound {
 		if rec, ok := e.IsSessionEgressGrounded(harnessLabel, sessionID); ok {
+			e.backfillGroundedNav(harnessLabel, sessionID, cwd)
 			e.RecordAndNotify(harnessLabel, event, "grounded", cwd, toolName, nil, "session.egress-grounded")
 			return "deny", formatGroundedBlockReason(rec), nil
 		}
@@ -353,7 +633,7 @@ func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cw
 		fb = "policy.sensitive-dir"
 	}
 	if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-		e.GroundSessionEgress(harnessLabel, sessionID, "tripwire", summarizeRuleList(findings), cwd)
+		e.GroundSessionEgressDetailed(harnessLabel, sessionID, "tripwire", toolName, summarizeRuleList(findings), cwd)
 	}
 	e.RecordAndNotify(harnessLabel, event, notifyDecision, cwd, toolName, findings, fb)
 	return decision, reason, findings

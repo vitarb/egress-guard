@@ -10,11 +10,14 @@ Supports both Linux tray protocols automatically:
   - Wayland / modern DEs (KDE, GNOME, Sway, Hyprland/Waybar): AyatanaAppIndicator3 / AppIndicator3 (SNI)
   - X11 window managers (i3bar, XFCE, Polybar, awesome, bspwm): Gtk.StatusIcon (XEmbed)
 
-Security & design guarantees:
-  - Read-only/unlock UI layered strictly on `egress-guard unlock --json` and `events --json`.
-  - Never reads `pii-private.toml`, transcripts, or raw secrets.
-  - Intentionally omits any global "Disable egress-guard" toggle (use per-session Unlock
-    or explicit `EGRESS_GUARD_DISABLED=1 <harness>` instead).
+Security & UX guarantees:
+  - Layered strictly on `egress-guard unlock --json` and `events --json`; never reads
+    `pii-private.toml`, transcripts, window titles, or raw secrets.
+  - Strict top-level height caps (max 5 locked sessions + overflow submenu; max 4
+    coalesced recent block rows) so menus stay compact and never overflow the screen.
+  - Per-session scoped unlock (`--harness` + `--mode`) with deliberate confirmation for
+    quarantined sessions; no global disable toggle or bulk unlock-all in the tray.
+  - Event-driven via Gio inotify monitors + single one-shot alert-expiry timer (no 30s poll).
 """
 
 from __future__ import annotations
@@ -28,9 +31,17 @@ import shutil
 import signal
 import subprocess
 import sys
+import warnings
 from typing import Any
 
+# Gtk.StatusIcon is deprecated in GTK3 in favor of SNI, but remains the only native
+# XEmbed tray protocol supported by i3bar and classic X11 bars.
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 ALERT_WINDOW_SECONDS = 300
+MAX_TOP_LOCKED = 5
+MAX_RECENT_GROUPS = 4
+EVENTS_TAIL_LIMIT = 30
 
 ICON_SVGS: dict[str, bytes] = {
     "ok": (
@@ -85,26 +96,28 @@ def cache_dir() -> pathlib.Path:
     return pathlib.Path.home() / ".cache/egress-guard"
 
 
-def media_socket_warm() -> bool:
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
-    return (pathlib.Path(runtime) / "egress-guard/media.sock").exists()
-
-
-def run_cli_json(eg_bin: str, args: list[str]) -> list[dict[str, Any]]:
+def run_cli_json(eg_bin: str, args: list[str]) -> tuple[bool, list[dict[str, Any]]]:
     try:
         res = subprocess.run(
             [eg_bin, *args],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=4,
             check=False,
         )
-        if res.returncode != 0 or not res.stdout.strip():
-            return []
-        parsed = json.loads(res.stdout)
-        return parsed if isinstance(parsed, list) else []
+        if res.returncode != 0:
+            return False, []
+        raw = res.stdout.strip()
+        if not raw:
+            return True, []
+        parsed = json.loads(raw)
+        if parsed is None:
+            return True, []
+        if isinstance(parsed, list):
+            return True, parsed
+        return False, []
     except Exception:
-        return []
+        return False, []
 
 
 def run_cli_action(eg_bin: str, args: list[str]) -> bool:
@@ -113,7 +126,7 @@ def run_cli_action(eg_bin: str, args: list[str]) -> bool:
             [eg_bin, *args],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=4,
             check=False,
         )
         return res.returncode == 0
@@ -135,116 +148,305 @@ def parse_rfc3339(ts: str) -> dt.datetime | None:
         return None
 
 
-def relative_age(ts: str, now: dt.datetime) -> str:
+def compact_age(ts: str, now: dt.datetime) -> str:
     parsed = parse_rfc3339(ts)
     if parsed is None:
         return ""
     secs = max(0, int((now - parsed).total_seconds()))
     if secs < 60:
-        return f"{secs}s ago"
+        return f"{secs}s"
     if secs < 3600:
-        return f"{secs // 60}m ago"
+        return f"{secs // 60}m"
     if secs < 86400:
-        return f"{secs // 3600}h ago"
-    return f"{secs // 86400}d ago"
+        return f"{secs // 3600}h"
+    return f"{secs // 86400}d"
 
 
-def short_id(sid: str) -> str:
+def short_session_tag(sid: str) -> str:
     s = sid.strip()
-    if len(s) <= 14:
-        return s
-    return s[:12] + "…"
-
-
-def truncate(text: str, limit: int = 56) -> str:
-    t = " ".join(str(text).split())
-    if len(t) <= limit:
-        return t
-    return t[: limit - 1] + "…"
-
-
-def compute_snapshot(eg_bin: str, now: dt.datetime | None = None) -> dict[str, Any]:
-    now = now or dt.datetime.now(dt.timezone.utc)
-    locked = run_cli_json(eg_bin, ["unlock", "--json"])
-    events = run_cli_json(eg_bin, ["events", "--json", "-n", "6"])
-
-    recent_alert = False
-    for ev in events:
-        parsed = parse_rfc3339(str(ev.get("timestamp", "")))
-        if parsed is not None and (now - parsed).total_seconds() <= ALERT_WINDOW_SECONDS:
-            recent_alert = True
+    for prefix in ("ses_", "conv_", "cid-"):
+        if s.startswith(prefix) and len(s) > len(prefix) + 4:
+            s = s[len(prefix) :]
             break
-
-    grounded_n = sum(1 for r in locked if r.get("mode") == "grounded")
-    quarantined_n = sum(1 for r in locked if r.get("mode") == "quarantined")
-
-    if recent_alert:
-        state = "alert"
-    elif locked:
-        state = "locked"
-    else:
-        state = "ok"
-
-    parts: list[str] = []
-    if grounded_n:
-        parts.append(f"{grounded_n} grounded")
-    if quarantined_n:
-        parts.append(f"{quarantined_n} quarantined")
-    if recent_alert:
-        parts.append("recent block")
-    summary = ", ".join(parts) if parts else "Armed"
-
-    return {
-        "state": state,
-        "summary": summary,
-        "grounded_count": grounded_n,
-        "quarantined_count": quarantined_n,
-        "media_warm": media_socket_warm(),
-        "locked": locked,
-        "events": list(reversed(events[-5:])),
-    }
+    return s[:8] if len(s) > 8 else s
 
 
-def focus_window_id(window_id: str) -> bool:
+def friendly_rule_label(rule_id: str) -> str:
+    r = rule_id.strip().lower()
+    if r == "pii.payment-card":
+        return "Payment card"
+    if r == "pii.ssn-contextual":
+        return "SSN"
+    if r == "pii.iban":
+        return "IBAN"
+    if r == "pii.passport-mrz":
+        return "Passport"
+    if r == "pii.aamva-barcode":
+        return "Driver license"
+    if r == "pii.exif-gps":
+        return "EXIF GPS"
+    if r.startswith("pii.private."):
+        return "Private PII"
+    if r.startswith("pii."):
+        return "PII"
+    if r == "secret.otpauth-uri":
+        return "2FA secret"
+    if r == "secret.wifi-qr":
+        return "Wi-Fi password"
+    if r == "secret.db-uri-password":
+        return "DB password"
+    if r == "secret.private-key-armored":
+        return "Private key"
+    if r.startswith("secret."):
+        return "Secret"
+    if r.startswith("file."):
+        return "Credential file"
+    if r.startswith("crypto."):
+        return "Wallet/key"
+    if r == "shell.guard-tamper":
+        return "Guard tamper"
+    if r in ("shell.env-dump", "shell.inline-env-read"):
+        return "Env dump"
+    if r.startswith("shell."):
+        return "Restricted shell"
+    if r == "session.egress-grounded":
+        return "Grounded block"
+    if r == "session.quarantined":
+        return "Quarantined"
+    if r == "media.incomplete":
+        return "Unscanned media"
+    return "Policy block"
+
+
+def friendly_event_label(ev: dict[str, Any]) -> str:
+    rules = [str(r) for r in (ev.get("rules") or []) if r]
+    tool = str(ev.get("tool") or "").strip().lower()
+    decision = str(ev.get("decision") or "").strip().lower()
+    if decision == "grounded" or (rules and rules[0] == "session.egress-grounded"):
+        if "search" in tool:
+            return "Web search grounded"
+        if "fetch" in tool or "url" in tool:
+            return "Web fetch grounded"
+        if tool in ("shell", "bash", "run_command"):
+            return "Network shell grounded"
+        return "Outbound tool grounded"
+    if rules:
+        return friendly_rule_label(rules[0])
+    return "Policy block"
+
+
+def coalesce_events(events: list[dict[str, Any]], max_groups: int = MAX_RECENT_GROUPS) -> list[dict[str, Any]]:
+    """Collapse consecutive/equivalent burst events (newest-first) before truncating."""
+    if not events:
+        return []
+    # Events from CLI are oldest-first; walk newest-first and merge equivalent adjacent/near items.
+    groups: list[dict[str, Any]] = []
+    for ev in reversed(events):
+        harness = str(ev.get("harness") or "Agent")
+        ws = str(ev.get("workspace") or "")
+        tool = str(ev.get("tool") or ev.get("event") or "")
+        decision = str(ev.get("decision") or "")
+        rules_key = tuple(sorted(str(r) for r in (ev.get("rules") or [])))
+        wid = str(ev.get("window_id") or "").strip()
+        key = (harness, ws, tool, decision, rules_key, wid)
+
+        matched = None
+        for g in groups:
+            if g["_key"] == key:
+                matched = g
+                break
+        if matched is not None:
+            matched["count"] += 1
+            if ev.get("urgency") == "critical":
+                matched["urgency"] = "critical"
+            continue
+
+        if len(groups) >= max_groups:
+            continue
+        groups.append(
+            {
+                "_key": key,
+                "timestamp": str(ev.get("timestamp") or ""),
+                "harness": harness,
+                "workspace": ws,
+                "tool": tool,
+                "decision": decision,
+                "label": friendly_event_label(ev),
+                "rules": list(rules_key),
+                "urgency": str(ev.get("urgency") or "normal"),
+                "window_id": wid,
+                "count": 1,
+            }
+        )
+    for g in groups:
+        g.pop("_key", None)
+    return groups
+
+
+def query_live_windows() -> tuple[str, dict[str, dict[str, Any]]]:
+    """Resolve live desktop windows once per refresh. Never captures or displays window titles."""
+    # 1. i3 on X11
+    if os.environ.get("DISPLAY") and shutil.which("i3-msg"):
+        try:
+            res = subprocess.run(["i3-msg", "-t", "get_tree"], capture_output=True, text=True, timeout=2, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                tree = json.loads(res.stdout)
+                found: dict[str, dict[str, Any]] = {}
+
+                def walk_i3(node: dict[str, Any], ws_num: int | None = None, ws_name: str = "") -> None:
+                    if node.get("type") == "workspace":
+                        ws_num = node.get("num") if isinstance(node.get("num"), int) else None
+                        ws_name = str(node.get("name") or "")
+                    wid = node.get("window")
+                    if isinstance(wid, int) and wid > 0:
+                        if ws_num is not None and ws_num >= 0:
+                            label = f"Workspace {ws_num}"
+                        elif ws_name == "__i3_scratch":
+                            label = "Scratchpad"
+                        else:
+                            label = "Workspace"
+                        found[str(wid)] = {"workspace_label": label, "con_id": node.get("id")}
+                    for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+                        walk_i3(child, ws_num, ws_name)
+
+                walk_i3(tree)
+                return "i3", found
+        except Exception:
+            pass
+
+    # 2. Sway (matches XWayland XID via node["window"] to resolve real Sway con_id)
+    if os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+        try:
+            res = subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, text=True, timeout=2, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                tree = json.loads(res.stdout)
+                found = {}
+
+                def walk_sway(node: dict[str, Any], ws_num: int | None = None, ws_name: str = "") -> None:
+                    if node.get("type") == "workspace":
+                        ws_num = node.get("num") if isinstance(node.get("num"), int) else None
+                        ws_name = str(node.get("name") or "")
+                    wid = node.get("window")
+                    if isinstance(wid, int) and wid > 0:
+                        if ws_num is not None and ws_num >= 0:
+                            label = f"Workspace {ws_num}"
+                        elif ws_name == "__i3_scratch":
+                            label = "Scratchpad"
+                        else:
+                            label = "Workspace"
+                        found[str(wid)] = {"workspace_label": label, "con_id": node.get("id")}
+                    for child in (node.get("nodes") or []) + (node.get("floating_nodes") or []):
+                        walk_sway(child, ws_num, ws_name)
+
+                walk_sway(tree)
+                return "sway", found
+        except Exception:
+            pass
+
+    # 3. Generic X11 fallback via wmctrl -l
+    if os.environ.get("DISPLAY") and shutil.which("wmctrl"):
+        try:
+            res = subprocess.run(["wmctrl", "-l"], capture_output=True, text=True, timeout=2, check=False)
+            if res.returncode == 0:
+                found = {}
+                for ln in res.stdout.splitlines():
+                    parts = ln.split(None, 3)
+                    if len(parts) >= 2 and parts[0].startswith("0x"):
+                        try:
+                            xid = str(int(parts[0], 16))
+                            desk = int(parts[1])
+                            label = f"Desktop {desk + 1}" if desk >= 0 else "Desktop"
+                            found[xid] = {"workspace_label": label, "con_id": None}
+                        except ValueError:
+                            continue
+                return "x11", found
+        except Exception:
+            pass
+
+    return "none", {}
+
+
+def focus_resolved_window(wm_kind: str, window_id: str, meta: dict[str, Any] | None) -> bool:
     wid = str(window_id).strip()
     if not wid.isdigit() or wid == "0":
         return False
-    if shutil.which("i3-msg"):
+    if wm_kind == "i3" and meta is not None and shutil.which("i3-msg"):
+        res = subprocess.run(["i3-msg", f"[id={wid}]", "focus"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return res.returncode == 0
+    if wm_kind == "sway" and meta is not None and meta.get("con_id") and shutil.which("swaymsg"):
         res = subprocess.run(
-            ["i3-msg", f"[id={wid}]", "focus"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if res.returncode == 0:
-            return True
-    if shutil.which("swaymsg"):
-        res = subprocess.run(
-            ["swaymsg", f"[con_id={wid}]", "focus"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if res.returncode == 0:
-            return True
-    if shutil.which("wmctrl"):
-        res = subprocess.run(
-            ["wmctrl", "-i", "-a", hex(int(wid))],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        if res.returncode == 0:
-            return True
-    if shutil.which("xdotool"):
-        res = subprocess.run(
-            ["xdotool", "windowactivate", wid],
+            ["swaymsg", f"[con_id={meta['con_id']}]", "focus"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
         return res.returncode == 0
+    if shutil.which("wmctrl"):
+        res = subprocess.run(["wmctrl", "-i", "-a", hex(int(wid))], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        if res.returncode == 0:
+            return True
+    if shutil.which("xdotool"):
+        res = subprocess.run(["xdotool", "windowactivate", wid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        return res.returncode == 0
     return False
+
+
+def compute_snapshot(eg_bin: str, now: dt.datetime | None = None, *, resolve_windows: bool = True) -> dict[str, Any]:
+    now = now or dt.datetime.now(dt.timezone.utc)
+    ok_lock, locked = run_cli_json(eg_bin, ["unlock", "--json"])
+    ok_ev, raw_events = run_cli_json(eg_bin, ["events", "--json", "-n", str(EVENTS_TAIL_LIMIT)])
+
+    cli_ok = ok_lock and ok_ev
+    wm_kind, live_windows = query_live_windows() if resolve_windows else ("none", {})
+
+    # Determine newest alert timestamp and next one-shot expiry time (seconds).
+    recent_alert = False
+    alert_expires_in: int | None = None
+    for ev in reversed(raw_events):
+        parsed = parse_rfc3339(str(ev.get("timestamp", "")))
+        if parsed is None:
+            continue
+        age = (now - parsed).total_seconds()
+        if age <= ALERT_WINDOW_SECONDS:
+            recent_alert = True
+            rem = max(2, int(ALERT_WINDOW_SECONDS - age) + 2)
+            if alert_expires_in is None or rem > alert_expires_in:
+                alert_expires_in = rem
+            break
+
+    # Partition newest-first: quarantined first, then grounded.
+    quarantined = [r for r in locked if r.get("mode") == "quarantined"]
+    grounded = [r for r in locked if r.get("mode") != "quarantined"]
+    ordered_locked = quarantined + grounded
+
+    if not cli_ok:
+        state = "alert"
+        summary = "Status unavailable"
+    elif recent_alert:
+        state = "alert"
+        summary = f"{len(ordered_locked)} locked · recent block" if ordered_locked else "Recent block"
+    elif ordered_locked:
+        state = "locked"
+        summary = f"{len(ordered_locked)} locked"
+    else:
+        state = "ok"
+        summary = "Armed"
+
+    return {
+        "ok": cli_ok,
+        "state": state,
+        "summary": summary,
+        "locked_count": len(ordered_locked),
+        "grounded_count": len(grounded),
+        "quarantined_count": len(quarantined),
+        "alert_expires_in": alert_expires_in,
+        "wm_kind": wm_kind,
+        "live_windows": live_windows,
+        "quarantined": quarantined,
+        "grounded": grounded,
+        "locked": ordered_locked,
+        "events": coalesce_events(raw_events, MAX_RECENT_GROUPS),
+    }
 
 
 def materialize_svg_icons() -> pathlib.Path:
@@ -264,8 +466,7 @@ def load_indicator_module() -> Any | None:
     for mod_name in ("AyatanaAppIndicator3", "AppIndicator3"):
         try:
             gi.require_version(mod_name, "0.1")
-            mod = __import__(f"gi.repository.{mod_name}", fromlist=[mod_name])
-            return mod
+            return __import__(f"gi.repository.{mod_name}", fromlist=[mod_name])
         except Exception:
             continue
     return None
@@ -285,7 +486,6 @@ def pick_backend(requested: str) -> tuple[str, Any | None]:
             raise RuntimeError("XEmbed backend requested but DISPLAY is not set.")
         return "xembed", None
 
-    # Auto selection: prefer SNI on Wayland (when available); prefer native XEmbed on X11 (e.g., i3bar).
     if has_wayland and ind_mod is not None:
         return "sni", ind_mod
     if has_x11:
@@ -310,9 +510,9 @@ def run_self_test(eg_bin: str) -> int:
             print(f"FAIL: icon {state_name} failed to render", file=sys.stderr)
             return 1
 
-    snap = compute_snapshot(eg_bin)
-    if snap["state"] not in ("ok", "locked", "alert"):
-        print(f"FAIL: unexpected state {snap['state']}", file=sys.stderr)
+    snap = compute_snapshot(eg_bin, resolve_windows=False)
+    if not snap["ok"] or snap["state"] not in ("ok", "locked", "alert"):
+        print(f"FAIL: unexpected state {snap}", file=sys.stderr)
         return 1
     icon_dir = materialize_svg_icons()
     for state_name in ICON_SVGS:
@@ -340,6 +540,7 @@ class EgressTrayApp:
         self.ind_mod = ind_mod
         self.monitors: dict[str, Any] = {}
         self.pending_refresh_id: int = 0
+        self.alert_expiry_id: int = 0
         self.snapshot: dict[str, Any] = compute_snapshot(eg_bin)
 
         self.pixbufs: dict[str, Any] = {}
@@ -372,12 +573,91 @@ class EgressTrayApp:
 
         self._apply_visual_state()
         self._sync_monitors()
-        GLib.timeout_add_seconds(30, self._on_periodic_tick)
+        self._schedule_alert_expiry()
 
     def _add_insensitive(self, menu: Any, label: str) -> None:
         item = self.Gtk.MenuItem(label=label)
         item.set_sensitive(False)
         menu.append(item)
+
+    def _session_base_label(self, rec: dict[str, Any], now: dt.datetime) -> str:
+        harness = str(rec.get("harness_display") or rec.get("harness") or "Agent")
+        ws = str(rec.get("workspace") or "").strip()
+        summary = str(rec.get("summary") or "Policy lock")
+        age = compact_age(str(rec.get("locked_at") or ""), now)
+        parts = [harness]
+        if ws and ws != "session":
+            parts.append(ws)
+        parts.append(summary)
+        if age:
+            parts.append(age)
+        return " · ".join(parts)
+
+    def _build_session_item(self, rec: dict[str, Any], label: str) -> Any:
+        Gtk = self.Gtk
+        mode = str(rec.get("mode") or "grounded")
+        harness_key = str(rec.get("harness") or "")
+        sid = str(rec.get("session_id") or "")
+        wid = str(rec.get("window_id") or "").strip()
+        rule_ids = [str(r) for r in (rec.get("rule_ids") or []) if r]
+        live_windows = self.snapshot["live_windows"]
+        wm_kind = self.snapshot["wm_kind"]
+        win_meta = live_windows.get(wid) if wid else None
+
+        row = Gtk.MenuItem(label=label)
+        sub = Gtk.Menu()
+
+        # 1. Primary action: Jump to Window (validated against live WM tree; never displays window titles)
+        if win_meta is not None:
+            ws_lbl = str(win_meta.get("workspace_label") or "Window")
+            jump_item = Gtk.MenuItem(label=f"Jump to Window · {ws_lbl}")
+            jump_item.connect("activate", lambda _w, w=wid, m=win_meta, k=wm_kind: focus_resolved_window(k, w, m))
+            sub.append(jump_item)
+        else:
+            self._add_insensitive(sub, "Window unavailable")
+
+        sub.append(Gtk.SeparatorMenuItem())
+
+        # 2. Scoped Unlock action (strictly scoped by --harness and --mode)
+        if mode == "grounded":
+            unlock_item = Gtk.MenuItem(label="Unlock Egress")
+            unlock_item.connect("activate", lambda _w, s=sid, h=harness_key: self._do_unlock_scoped(s, h, "grounded"))
+            sub.append(unlock_item)
+        else:
+            self._add_insensitive(sub, "Start a fresh session (/new) recommended")
+            clear_parent = Gtk.MenuItem(label="Clear Quarantine")
+            confirm_menu = Gtk.Menu()
+            confirm_item = Gtk.MenuItem(label="Confirm Clear Quarantine")
+            confirm_item.connect(
+                "activate", lambda _w, s=sid, h=harness_key: self._do_unlock_scoped(s, h, "quarantined")
+            )
+            confirm_menu.append(confirm_item)
+            clear_parent.set_submenu(confirm_menu)
+            sub.append(clear_parent)
+
+        sub.append(Gtk.SeparatorMenuItem())
+
+        # 3. Compact sanitized details footer
+        self._add_insensitive(sub, f"Session   {short_session_tag(sid)}")
+        if rule_ids:
+            self._add_insensitive(sub, f"Rule      {', '.join(rule_ids[:2])}")
+
+        row.set_submenu(sub)
+        return row
+
+    def _render_session_rows(self, records: list[dict[str, Any]], now: dt.datetime) -> list[Any]:
+        # Disambiguate identical row labels with a short session tag only when needed.
+        base_labels = [self._session_base_label(r, now) for r in records]
+        counts: dict[str, int] = {}
+        for lbl in base_labels:
+            counts[lbl] = counts.get(lbl, 0) + 1
+
+        items: list[Any] = []
+        for rec, lbl in zip(records, base_labels):
+            if counts[lbl] > 1:
+                lbl = f"{lbl} · #{short_session_tag(str(rec.get('session_id') or ''))}"
+            items.append(self._build_session_item(rec, f"  {lbl}"))
+        return items
 
     def _build_menu(self) -> Any:
         Gtk = self.Gtk
@@ -385,64 +665,70 @@ class EgressTrayApp:
         snap = self.snapshot
         now = dt.datetime.now(dt.timezone.utc)
 
-        ocr_tag = " · OCR warm" if snap["media_warm"] else ""
-        self._add_insensitive(menu, f"egress-guard · {snap['summary']}{ocr_tag}")
+        self._add_insensitive(menu, f"Egress Guard · {snap['summary']}")
         menu.append(Gtk.SeparatorMenuItem())
 
-        locked = snap["locked"]
-        if locked:
-            self._add_insensitive(menu, f"Locked Sessions ({len(locked)})")
-            for rec in locked[:10]:
-                mode = str(rec.get("mode", "locked"))
-                harness = str(rec.get("harness", "?"))
-                sid = str(rec.get("session_id", ""))
-                ws = str(rec.get("workspace") or "")
-                reason = str(rec.get("reason", ""))
-                raw_rules = str(rec.get("rules", "")).removeprefix("Blocked by egress-guard: ")
-                rules = truncate(raw_rules, 48)
-                loc = f" {ws}" if ws else ""
-                bullet = "●" if mode == "grounded" else "◆"
-                parent = Gtk.MenuItem(label=f"{bullet} [{harness}]{loc} {short_id(sid)} ({mode})")
-
-                sub = Gtk.Menu()
-                self._add_insensitive(sub, f"Reason: {reason}")
-                if rules:
-                    self._add_insensitive(sub, f"Rules: {rules}")
-                sub.append(Gtk.SeparatorMenuItem())
-                unlock_label = (
-                    "Unlock Session (re-enable egress)"
-                    if mode == "grounded"
-                    else "Clear Quarantine (/new still recommended)"
-                )
-                unlock_item = Gtk.MenuItem(label=unlock_label)
-                unlock_item.connect("activate", lambda _w, s=sid: self._do_unlock(s))
-                sub.append(unlock_item)
-                parent.set_submenu(sub)
-                menu.append(parent)
-
-            unlock_all = Gtk.MenuItem(label=f"Unlock All ({len(locked)})")
-            unlock_all.connect("activate", lambda _w: self._do_unlock_all())
-            menu.append(unlock_all)
+        if not snap["ok"]:
+            self._add_insensitive(menu, "Unable to query egress-guard CLI")
         else:
-            self._add_insensitive(menu, "No locked sessions")
+            quarantined = snap["quarantined"]
+            grounded = snap["grounded"]
+
+            # Enforce strict top-level cap (MAX_TOP_LOCKED) so menu never overflows the screen.
+            # Prioritize quarantined sessions first, then newest grounded sessions; fold rest cleanly.
+            top_q = quarantined[:MAX_TOP_LOCKED]
+            rem_slots = max(0, MAX_TOP_LOCKED - len(top_q))
+            top_g = grounded[:rem_slots]
+            overflow = quarantined[len(top_q) :] + grounded[len(top_g) :]
+
+            if top_q:
+                self._add_insensitive(menu, f"QUARANTINED · {len(quarantined)}")
+                for item in self._render_session_rows(top_q, now):
+                    menu.append(item)
+            if top_g:
+                if top_q:
+                    menu.append(Gtk.SeparatorMenuItem())
+                self._add_insensitive(menu, f"EGRESS GROUNDED · {len(grounded)}")
+                for item in self._render_session_rows(top_g, now):
+                    menu.append(item)
+            if overflow:
+                more_parent = Gtk.MenuItem(label=f"  More locked sessions ({len(overflow)})")
+                more_menu = Gtk.Menu()
+                for item in self._render_session_rows(overflow[:20], now):
+                    more_menu.append(item)
+                if len(overflow) > 20:
+                    self._add_insensitive(more_menu, f"… and {len(overflow) - 20} more (use CLI `egress-guard unlock`)")
+                more_parent.set_submenu(more_menu)
+                menu.append(more_parent)
+            if not top_q and not top_g:
+                self._add_insensitive(menu, "No locked sessions")
 
         menu.append(Gtk.SeparatorMenuItem())
 
         events = snap["events"]
         if events:
-            self._add_insensitive(menu, f"Recent Blocks ({len(events)})")
+            self._add_insensitive(menu, "RECENT BLOCKS")
+            live_windows = snap["live_windows"]
+            wm_kind = snap["wm_kind"]
             for ev in events:
-                age = relative_age(str(ev.get("timestamp", "")), now)
-                harness = str(ev.get("harness", "?"))
-                tool = str(ev.get("tool") or ev.get("event") or "")
-                rules_list = ev.get("rules") or []
-                rule_txt = truncate(", ".join(str(r) for r in rules_list), 32)
-                urg = " [CRITICAL]" if ev.get("urgency") == "critical" else ""
-                wid = str(ev.get("window_id") or "").strip()
-                prefix = f"{age} · " if age else ""
-                item = Gtk.MenuItem(label=f"{prefix}{harness} · {tool} · {rule_txt}{urg}")
-                if wid.isdigit() and wid != "0":
-                    item.connect("activate", lambda _w, w=wid: focus_window_id(w))
+                harness = ev["harness"]
+                ws = ev["workspace"]
+                lbl = ev["label"]
+                cnt = f" ×{ev['count']}" if ev["count"] > 1 else ""
+                age = compact_age(ev["timestamp"], now)
+                urg = "!" if ev["urgency"] == "critical" else ""
+                parts = [harness]
+                if ws and ws != "session":
+                    parts.append(ws)
+                parts.append(f"{lbl}{cnt}")
+                if age:
+                    parts.append(age)
+                row_text = "  " + ("[! ] " if urg else "") + " · ".join(parts)
+                item = Gtk.MenuItem(label=row_text)
+                wid = ev["window_id"]
+                win_meta = live_windows.get(wid) if wid else None
+                if win_meta is not None:
+                    item.connect("activate", lambda _w, w=wid, m=win_meta, k=wm_kind: focus_resolved_window(k, w, m))
                 else:
                     item.set_sensitive(False)
                 menu.append(item)
@@ -468,10 +754,7 @@ class EgressTrayApp:
 
     def _apply_visual_state(self) -> None:
         state = self.snapshot["state"]
-        tooltip = f"egress-guard — {self.snapshot['summary']}"
-        if self.snapshot["media_warm"]:
-            tooltip += " (OCR warm)"
-
+        tooltip = f"Egress Guard — {self.snapshot['summary']}"
         if self.status_icon is not None:
             self.status_icon.set_from_pixbuf(self.pixbufs[state])
             self.status_icon.set_tooltip_text(tooltip)
@@ -483,6 +766,19 @@ class EgressTrayApp:
                 self.indicator.set_icon(icon_name)
             self.indicator.set_menu(self.menu)
 
+    def _schedule_alert_expiry(self) -> None:
+        if self.alert_expiry_id:
+            self.GLib.source_remove(self.alert_expiry_id)
+            self.alert_expiry_id = 0
+        secs = self.snapshot.get("alert_expires_in")
+        if isinstance(secs, int) and secs > 0:
+            self.alert_expiry_id = self.GLib.timeout_add_seconds(secs, self._on_alert_expired)
+
+    def _on_alert_expired(self) -> bool:
+        self.alert_expiry_id = 0
+        self.refresh_now()
+        return False
+
     def _on_popup_menu(self, icon: Any, button: int, activate_time: int) -> None:
         self.refresh_now()
         self.menu.popup(None, None, self.Gtk.StatusIcon.position_menu, icon, button, activate_time)
@@ -491,12 +787,14 @@ class EgressTrayApp:
         self.refresh_now()
         self.menu.popup(None, None, self.Gtk.StatusIcon.position_menu, icon, 0, self.Gtk.get_current_event_time())
 
-    def _do_unlock(self, sid: str) -> None:
-        run_cli_action(self.eg_bin, ["unlock", sid])
-        self.refresh_now()
-
-    def _do_unlock_all(self) -> None:
-        run_cli_action(self.eg_bin, ["unlock", "--all"])
+    def _do_unlock_scoped(self, sid: str, harness: str, mode: str) -> None:
+        args = ["unlock"]
+        if harness:
+            args += ["--harness", harness]
+        if mode:
+            args += ["--mode", mode]
+        args.append(sid)
+        run_cli_action(self.eg_bin, args)
         self.refresh_now()
 
     def _do_clear_events(self) -> None:
@@ -539,19 +837,21 @@ class EgressTrayApp:
         self.refresh_now()
         return False
 
-    def _on_periodic_tick(self) -> bool:
-        self._sync_monitors()
-        self.refresh_now()
-        return True
-
     def refresh_now(self) -> None:
         self.snapshot = compute_snapshot(self.eg_bin)
         self.menu = self._build_menu()
         self._apply_visual_state()
+        self._schedule_alert_expiry()
 
     def run(self) -> int:
-        self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signal.SIGINT, self._quit_signal)
-        self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._quit_signal)
+        try:
+            from gi.repository import GLibUnix  # type: ignore[attr-defined]
+
+            GLibUnix.signal_add(self.GLib.PRIORITY_DEFAULT, signal.SIGINT, self._quit_signal)
+            GLibUnix.signal_add(self.GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._quit_signal)
+        except Exception:
+            self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signal.SIGINT, self._quit_signal)
+            self.GLib.unix_signal_add(self.GLib.PRIORITY_DEFAULT, signal.SIGTERM, self._quit_signal)
         self.Gtk.main()
         return 0
 

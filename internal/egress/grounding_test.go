@@ -74,6 +74,7 @@ func TestDashlessAndDotGroupedOutboundPAN(t *testing.T) {
 }
 
 func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
+	t.Setenv("WINDOWID", "")
 	cfg := testConfig(t)
 	eng := NewEngine(cfg)
 	dir := t.TempDir()
@@ -163,13 +164,39 @@ func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
 		}
 	}
 
-	// 7. Operator unified ListLockedSessions + UnlockSession covers both quarantined & grounded sessions!
-	eng.quarantineSession("agy", "agy-conv-1", "pii.ssn-contextual (1111111111111111)")
+	// 7. Operator unified ListLockedSessions (newest-first, summaries, window_id) + scoped UnlockSessionScoped!
+	t.Setenv("WINDOWID", "23075691")
+	eng.quarantineSessionDetailed("agy", "agy-conv-1", "prompt_block", "", "pii.ssn-contextual (1111111111111111)", dir)
+	// Also test backfill of window_id on already-grounded session without overwriting original taint_ingest cause!
+	eng.backfillGroundedNav("opencode", sidTaint, dir)
+
 	locked, err := eng.ListLockedSessions()
 	if err != nil || len(locked) != 2 {
 		t.Fatalf("expected 2 unified locked sessions (1 quarantined + 1 grounded), got err=%v locked=%+v", err, locked)
 	}
-	q, g, err := eng.UnlockSession(sidTaint, false)
+	// Verify structured summaries, harness display names, and window_id capture.
+	byID := map[string]LockedSession{}
+	for _, r := range locked {
+		byID[r.SessionID] = r
+	}
+	if byID["agy-conv-1"].Summary != "Blocked SSN in prompt" || byID["agy-conv-1"].HarnessDisplay != "Antigravity" || byID["agy-conv-1"].WindowID != "23075691" {
+		t.Fatalf("unexpected quarantined projection: %+v", byID["agy-conv-1"])
+	}
+	if byID[sidTaint].Summary != "Saw payment card" || byID[sidTaint].HarnessDisplay != "OpenCode" || byID[sidTaint].WindowID != "23075691" {
+		t.Fatalf("unexpected grounded projection: %+v", byID[sidTaint])
+	}
+
+	// Verify scoped unlock clears ONLY the selected (harness, mode) even when session IDs collide!
+	eng.GroundSessionEgressDetailed("agy", "agy-conv-1", "tripwire", "websearch", "pii.payment-card (f355e784750a5c21)", dir)
+	qScoped, gScoped, err := eng.UnlockSessionScoped("agy-conv-1", "agy", "grounded", false)
+	if err != nil || qScoped != 0 || gScoped != 1 {
+		t.Fatalf("scoped grounded unlock failed: q=%d g=%d err=%v", qScoped, gScoped, err)
+	}
+	if _, stillQ := eng.isSessionQuarantined("agy", "agy-conv-1"); !stillQ {
+		t.Fatalf("scoped grounded unlock unexpectedly cleared quarantine on same session ID")
+	}
+
+	q, g, err := eng.UnlockSessionScoped(sidTaint, "opencode", "grounded", false)
 	if err != nil || q != 0 || g != 1 {
 		t.Fatalf("unlock failed: q=%d g=%d err=%v", q, g, err)
 	}

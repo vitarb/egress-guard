@@ -28,7 +28,7 @@ Usage:
   egress-guard hook <agy|claude|codex|pi|opencode|gemini|cursor|windsurf>
   egress-guard serve-uds <socket-path>
   egress-guard allow --repo PATH --path RELPATH --rule RULE_ID --fingerprint FP [--reason TEXT]
-  egress-guard unlock [--list | --json | --all | <session-id>]
+  egress-guard unlock [--list | --json | --all | [--harness NAME] [--mode quarantined|grounded] <session-id>]
   egress-guard events [-n N] [--json] [--clear]
   egress-guard setup-media [--venv DIR] [--model-dir DIR] [--model-bundle PATH] [--threads N] [--no-config]
   egress-guard doctor-check
@@ -366,6 +366,8 @@ func cmdUnlock(args []string) int {
 	list := fs.Bool("list", false, "List all quarantined and egress-grounded sessions (default when no session ID is given)")
 	asJSON := fs.Bool("json", false, "Emit locked sessions as a JSON array")
 	all := fs.Bool("all", false, "Unlock all quarantined and egress-grounded sessions")
+	harness := fs.String("harness", "", "Optional harness filter (e.g. opencode, agy, pi, claude)")
+	mode := fs.String("mode", "", "Optional lock mode filter (quarantined | grounded)")
 	if err := fs.Parse(args); err != nil {
 		return egress.ExitIncomplete
 	}
@@ -401,14 +403,14 @@ func cmdUnlock(args []string) int {
 			if ws == "" {
 				ws = "-"
 			}
-			fmt.Printf("%-11s  [%-8s]  %s  reason=%-14s  workspace=%s  locked_at=%s  rules=%s\n",
-				r.Mode, r.Harness, r.SessionID, r.Reason, ws, r.LockedAt, r.Rules)
+			fmt.Printf("%-11s  %-11s  %-14s  %s  (%s)  [%s]\n",
+				r.Mode, r.HarnessDisplay, ws, r.Summary, r.LockedAt, r.SessionID)
 		}
 		return 0
 	}
 
 	if *all {
-		q, g, uerr := eng.UnlockSession("", true)
+		q, g, uerr := eng.UnlockSessionScoped("", *harness, *mode, true)
 		if uerr != nil {
 			fmt.Fprintf(os.Stderr, "[egress-guard] unlock failed: %v\n", uerr)
 			return egress.ExitIncomplete
@@ -421,7 +423,7 @@ func cmdUnlock(args []string) int {
 	}
 
 	sid := rem[0]
-	q, g, uerr := eng.UnlockSession(sid, false)
+	q, g, uerr := eng.UnlockSessionScoped(sid, *harness, *mode, false)
 	if uerr != nil {
 		fmt.Fprintf(os.Stderr, "[egress-guard] unlock failed: %v\n", uerr)
 		return egress.ExitIncomplete
@@ -609,6 +611,9 @@ func cmdEvents(args []string) int {
 		return egress.ExitIncomplete
 	}
 	if *asJSON {
+		if events == nil {
+			events = []egress.NotifyEvent{}
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(events)

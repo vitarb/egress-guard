@@ -29,10 +29,16 @@ func isHookDisabled() bool {
 // or sensitive tool output that would flush to the cloud LLM on a later clean turn.
 // Never stores raw secret values — only rule summaries and metadata.
 type SessionQuarantineRecord struct {
-	Harness   string `json:"harness"`
-	SessionID string `json:"session_id"`
-	BlockedAt string `json:"blocked_at"`
-	Rules     string `json:"rules"`
+	Harness    string   `json:"harness"`
+	SessionID  string   `json:"session_id"`
+	Reason     string   `json:"reason,omitempty"` // "prompt_block" | "tool_output" | "transcript_history"
+	Tool       string   `json:"tool,omitempty"`
+	RuleIDs    []string `json:"rule_ids,omitempty"`
+	Workspace  string   `json:"workspace,omitempty"`
+	WindowID   string   `json:"window_id,omitempty"`
+	WindowKind string   `json:"window_kind,omitempty"` // "x11"
+	BlockedAt  string   `json:"blocked_at"`
+	Rules      string   `json:"rules"`
 }
 
 func (e *Engine) quarantineDir(harness string) string {
@@ -98,30 +104,81 @@ func (e *Engine) isSessionQuarantined(harness, sessionID string) (*SessionQuaran
 	return &rec, true
 }
 
+func (e *Engine) backfillQuarantineNav(harness, sessionID, cwd string) {
+	rec, ok := e.isSessionQuarantined(harness, sessionID)
+	if !ok {
+		return
+	}
+	changed := false
+	if rec.WindowID == "" {
+		if wid, wkind := currentWindowTarget(); wid != "" {
+			rec.WindowID = wid
+			rec.WindowKind = wkind
+			changed = true
+		}
+	}
+	if rec.Workspace == "" && strings.TrimSpace(cwd) != "" {
+		if ws := sanitizeWorkspaceLabel(cwd); ws != "session" {
+			rec.Workspace = ws
+			changed = true
+		}
+	}
+	if changed {
+		if p := e.sessionQuarantinePath(harness, sessionID); p != "" {
+			writeJSONAtomic(p, rec)
+		}
+	}
+}
+
 func (e *Engine) quarantineSession(harness, sessionID, rules string) {
+	e.quarantineSessionDetailed(harness, sessionID, "transcript_history", "", rules, "")
+}
+
+func (e *Engine) quarantineSessionDetailed(harness, sessionID, reason, tool, rules, cwd string) {
 	p := e.sessionQuarantinePath(harness, sessionID)
 	if p == "" {
 		return
 	}
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if existing, ok := e.isSessionQuarantined(harness, sessionID); ok {
+		changed := false
+		if existing.WindowID == "" {
+			if wid, wkind := currentWindowTarget(); wid != "" {
+				existing.WindowID = wid
+				existing.WindowKind = wkind
+				changed = true
+			}
+		}
+		if existing.Workspace == "" && strings.TrimSpace(cwd) != "" {
+			if ws := sanitizeWorkspaceLabel(cwd); ws != "session" {
+				existing.Workspace = ws
+				changed = true
+			}
+		}
+		if changed {
+			writeJSONAtomic(p, existing)
+		}
 		return
+	}
+	wid, wkind := currentWindowTarget()
+	ws := ""
+	if strings.TrimSpace(cwd) != "" {
+		if cand := sanitizeWorkspaceLabel(cwd); cand != "session" {
+			ws = cand
+		}
 	}
 	rec := SessionQuarantineRecord{
-		Harness:   harness,
-		SessionID: sessionID,
-		BlockedAt: time.Now().UTC().Format(time.RFC3339),
-		Rules:     rules,
+		Harness:    harness,
+		SessionID:  sessionID,
+		Reason:     reason,
+		Tool:       sanitizeToolLabel(tool),
+		RuleIDs:    extractSafeRuleIDs(rules),
+		Workspace:  ws,
+		WindowID:   wid,
+		WindowKind: wkind,
+		BlockedAt:  time.Now().UTC().Format(time.RFC3339),
+		Rules:      cleanQuarantineRules(rules),
 	}
-	b, err := json.MarshalIndent(rec, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := p + fmt.Sprintf(".tmp.%d", os.Getpid())
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
-		return
-	}
-	_ = os.Rename(tmp, p)
+	writeJSONAtomic(p, rec)
 }
 
 // ListQuarantinedSessions returns all quarantined Antigravity and Claude sessions.
@@ -158,10 +215,22 @@ func (e *Engine) ListQuarantinedSessions() ([]SessionQuarantineRecord, error) {
 
 // UnquarantineSession removes one or all quarantined Antigravity/Claude session markers.
 func (e *Engine) UnquarantineSession(sessionID string, all bool) (int, error) {
+	return e.UnquarantineSessionForHarness(sessionID, "", all)
+}
+
+// UnquarantineSessionForHarness removes quarantined markers optionally narrowed to one harness.
+func (e *Engine) UnquarantineSessionForHarness(sessionID, harness string, all bool) (int, error) {
 	removed := 0
-	for _, harness := range []string{"agy", "claude"} {
+	filterHarness := ""
+	if strings.TrimSpace(harness) != "" {
+		filterHarness = normalizeHarnessKey(harness)
+	}
+	for _, h := range []string{"agy", "claude"} {
+		if filterHarness != "" && h != filterHarness {
+			continue
+		}
 		if all {
-			dir := e.quarantineDir(harness)
+			dir := e.quarantineDir(h)
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				if os.IsNotExist(err) {
@@ -179,7 +248,7 @@ func (e *Engine) UnquarantineSession(sessionID string, all bool) (int, error) {
 			}
 			continue
 		}
-		p := e.sessionQuarantinePath(harness, sessionID)
+		p := e.sessionQuarantinePath(h, sessionID)
 		if p == "" {
 			return 0, fmt.Errorf("empty session/conversation ID")
 		}
@@ -1144,6 +1213,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		// Antigravity retains rejected USER_INPUT steps in conversation history, so sending a later
 		// clean message in the same conversation would otherwise flush earlier blocked prompts to the cloud.
 		if rec, ok := e.isSessionQuarantined("agy", payload.ConversationID); ok {
+			e.backfillQuarantineNav("agy", payload.ConversationID, payload.CWD)
 			return terminateAgy(fmt.Sprintf(
 				"Blocked by egress-guard: this conversation is quarantined (%s) because Antigravity retains earlier blocked prompts in history and would flush them to the cloud model. Start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
 				cleanQuarantineRules(rec.Rules),
@@ -1167,7 +1237,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 				}
 				if len(blocked) > 0 {
 					ruleList := summarizeRuleList(blocked)
-					e.quarantineSession("agy", payload.ConversationID, ruleList)
+					e.quarantineSessionDetailed("agy", payload.ConversationID, "prompt_block", "", ruleList, payload.CWD)
 					return terminateAgy(fmt.Sprintf(
 						"Blocked by egress-guard: %s — conversation quarantined so this blocked prompt cannot flush to the cloud on a later message. Start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
 						ruleList,
@@ -1179,7 +1249,7 @@ func (e *Engine) HandleAgyHook(raw []byte) ([]byte, error) {
 		// Layer 2: Defense-in-depth inspection of unsent steps in transcriptPath (after last PLANNER_RESPONSE).
 		if tainted, reason := e.inspectUnsentAgyTranscript(payload.TranscriptPath, payload.CWD); tainted {
 			cleanReason := cleanQuarantineRules(reason)
-			e.quarantineSession("agy", payload.ConversationID, cleanReason)
+			e.quarantineSessionDetailed("agy", payload.ConversationID, "transcript_history", "", cleanReason, payload.CWD)
 			return terminateAgy(fmt.Sprintf(
 				"Blocked by egress-guard: unsent conversation history contains blocked material (%s) that would flush to the cloud model. Conversation is now quarantined — start a new session (/new) to continue safely, or use a local zero-egress session for sensitive material.",
 				cleanReason,
@@ -1218,6 +1288,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		// Claude Code retains the unsent tool_result in its transcript after PostToolUse `continue: false`,
 		// so resuming or sending another message in the same session would otherwise flush that secret.
 		if rec, ok := e.isSessionQuarantined("claude", payload.SessionID); ok {
+			e.backfillQuarantineNav("claude", payload.SessionID, payload.CWD)
 			return json.Marshal(map[string]any{
 				"decision": "block",
 				"reason": fmt.Sprintf(
@@ -1229,7 +1300,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		// Layer 2: Defense-in-depth inspection of unsent tool_result blocks in transcript_path.
 		if tainted, reason := e.inspectUnsentClaudeTranscript(payload.TranscriptPath, payload.CWD); tainted {
 			cleanReason := cleanQuarantineRules(reason)
-			e.quarantineSession("claude", payload.SessionID, cleanReason)
+			e.quarantineSessionDetailed("claude", payload.SessionID, "transcript_history", "", cleanReason, payload.CWD)
 			return json.Marshal(map[string]any{
 				"decision": "block",
 				"reason": fmt.Sprintf(
@@ -1266,6 +1337,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 
 	case "PreToolUse":
 		if rec, ok := e.isSessionQuarantined("claude", payload.SessionID); ok {
+			e.backfillQuarantineNav("claude", payload.SessionID, payload.CWD)
 			e.RecordAndNotify("Claude Code", "PreToolUse", "quarantine", payload.CWD, payload.ToolName, nil, "session.quarantined")
 			return json.Marshal(map[string]any{
 				"hookSpecificOutput": map[string]any{
@@ -1319,7 +1391,7 @@ func (e *Engine) HandleClaudeHook(raw []byte) ([]byte, error) {
 		}
 		ruleList := summarizeRuleList(blocked)
 		summary := summarizeFindings(blocked)
-		e.quarantineSession("claude", payload.SessionID, ruleList)
+		e.quarantineSessionDetailed("claude", payload.SessionID, "tool_output", payload.ToolName, ruleList, payload.CWD)
 		e.RecordAndNotify("Claude Code", "PostToolUse", "quarantine", payload.CWD, payload.ToolName, blocked, "policy.block")
 		return json.Marshal(map[string]any{
 			"continue":   false,
@@ -1476,6 +1548,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 			return PiHookResponse{Decision: "allow"}
 		}
 		if _, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
+			e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 			return PiHookResponse{Decision: "allow", Grounded: true}
 		}
 		var taintFindings []Finding
@@ -1523,7 +1596,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 			}
 		}
 		if len(taintFindings) > 0 {
-			e.GroundSessionEgress(harness, req.SessionID, "taint_ingest", summarizeRuleList(taintFindings), req.CWD)
+			e.GroundSessionEgressDetailed(harness, req.SessionID, "taint_ingest", req.ToolName, summarizeRuleList(taintFindings), req.CWD)
 			return PiHookResponse{Decision: "allow", Grounded: true}
 		}
 		return PiHookResponse{Decision: "allow"}
@@ -1532,6 +1605,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 		// Outbound external-egress tool (websearch, webfetch, cloud subagent, remote MCP).
 		// Always check session grounding first so tainted/tripped sessions cannot bypass via encoding.
 		if rec, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
+			e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 			reason := formatGroundedBlockReason(rec)
 			e.RecordAndNotify(harness, "tool_egress", "grounded", req.CWD, req.ToolName, nil, "session.egress-grounded")
 			return PiHookResponse{Decision: "block", Reason: reason, Grounded: true}
@@ -1548,7 +1622,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				if len(findings) == 0 {
 					ruleSummary = fb
 				}
-				e.GroundSessionEgress(harness, req.SessionID, "tripwire", ruleSummary, req.CWD)
+				e.GroundSessionEgressDetailed(harness, req.SessionID, "tripwire", req.ToolName, ruleSummary, req.CWD)
 				grounded = true
 				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unlock %s`).", strings.TrimSpace(req.SessionID))
 			}
@@ -1561,6 +1635,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 		outbound := isToolInvocationOutboundNetwork(req.ToolName, req.Args)
 		if outbound {
 			if rec, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
+				e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 				reason := formatGroundedBlockReason(rec)
 				e.RecordAndNotify(harness, req.Kind, "grounded", req.CWD, req.ToolName, nil, "session.egress-grounded")
 				return PiHookResponse{Decision: "block", Reason: reason, Grounded: true}
@@ -1574,7 +1649,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 			}
 			grounded := false
 			if outbound && e.Cfg.GroundOnTripwireEnabled() && strings.TrimSpace(req.SessionID) != "" {
-				e.GroundSessionEgress(harness, req.SessionID, "tripwire", summarizeRuleList(findings), req.CWD)
+				e.GroundSessionEgressDetailed(harness, req.SessionID, "tripwire", req.ToolName, summarizeRuleList(findings), req.CWD)
 				grounded = true
 			}
 			e.RecordAndNotify(harness, req.Kind, "block", req.CWD, req.ToolName, findings, fb)
@@ -1593,6 +1668,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 		// block immediately regardless of payload or encoding (pure local shell commands still pass).
 		if shellCommandHasOutboundNetwork(cmd) {
 			if rec, ok := e.IsSessionEgressGrounded(harness, req.SessionID); ok {
+				e.backfillGroundedNav(harness, req.SessionID, req.CWD)
 				reason := formatGroundedBlockReason(rec)
 				e.RecordAndNotify(harness, "shell_egress", "grounded", req.CWD, "shell", nil, "session.egress-grounded")
 				return PiHookResponse{Decision: "block", Reason: reason, Grounded: true}
@@ -1610,7 +1686,7 @@ func (e *Engine) handlePluginHook(harness string, req PiHookRequest) PiHookRespo
 				if len(findings) == 0 {
 					ruleSummary = fb
 				}
-				e.GroundSessionEgress(harness, req.SessionID, "tripwire", ruleSummary, req.CWD)
+				e.GroundSessionEgressDetailed(harness, req.SessionID, "tripwire", "shell", ruleSummary, req.CWD)
 				grounded = true
 				reason += fmt.Sprintf(" — outbound egress for this session is now grounded (start a new session or run `egress-guard unlock %s`).", strings.TrimSpace(req.SessionID))
 			}
