@@ -53,11 +53,14 @@ type Finding struct {
 	Redacted    string  `json:"redacted"`
 	Advisory    bool    `json:"advisory,omitempty"`
 	Source      string  `json:"source,omitempty"`
+	ambiguous   bool
 }
 
 // Structured fixed-vocabulary reason codes for incomplete scans and policy blocks.
 const (
 	ReasonPolicyBlock           = "policy.block"
+	ReasonPolicyAmbiguous       = "policy.ambiguous"
+	ReasonShellGlobUnresolved   = "shell.glob_unresolved"
 	ReasonSessionGrounded       = "session.egress-grounded"
 	ReasonSessionQuarantined    = "session.quarantined"
 	ReasonHookDeadlineExceeded  = "hook.deadline_exceeded"

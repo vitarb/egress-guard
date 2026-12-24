@@ -284,6 +284,35 @@ func TestSessionTaintOnIngestAndTripwireGrounding(t *testing.T) {
 	}
 }
 
+func TestUnlockListingAndAntiTamper(t *testing.T) {
+	eng := NewEngine(testConfig(t))
+	dir := t.TempDir()
+	for _, tc := range []struct{ cmd, want string }{
+		{"egress-guard unlock", "allow"},
+		{"egress-guard unlock --list", "allow"},
+		{"egress-guard unlock --json | jq length", "allow"},
+		{"command egress-guard unlock -list -json", "allow"},
+		{"egress-guard unlock --all", "block"},
+		{"egress-guard unlock --mode grounded ses_test", "block"},
+		{"egress-guard unlock --json=false ses_test", "block"},
+		{"egress-guard unlock --list --all", "block"},
+		{"egress-guard unlock $target", "block"},
+		{"egress-guard unlock$(get_options)", "block"},
+		{"egress-guard unlock --json$(get_options)", "block"},
+		{"egress-guard unlock --list && egress-guard unlock ses_test", "block"},
+	} {
+		for _, kind := range []string{"tool_before", "shell_egress"} {
+			got := eng.HandleOpenCodeHook(PiHookRequest{
+				Kind: kind, CWD: dir, ToolName: "bash",
+				Args: map[string]any{"command": tc.cmd},
+			})
+			if got.Decision != tc.want || (tc.want == "block" && !strings.Contains(got.Reason, "shell.guard-tamper")) {
+				t.Errorf("%s %q: want %s, got %s (%s)", kind, tc.cmd, tc.want, got.Decision, got.Reason)
+			}
+		}
+	}
+}
+
 func TestPauseResumeHooksAndAntiTamper(t *testing.T) {
 	cfg := testConfig(t)
 	eng := NewEngine(cfg)

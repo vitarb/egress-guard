@@ -13,12 +13,56 @@ import (
 	blscan "github.com/betterleaks/betterleaks/v2/scan"
 )
 
-// reUpperSnakeIdent matches ALL_CAPS_SNAKE_CASE constant/variable references like VALKEY_PASS or DB_PASSWORD.
+// Each service word is short and alphabetic, e.g. YOUR_CLOUDFLARE_TOKEN
+// or YOUR_SERVICE_API_KEY. Capture only the optional service qualifiers.
+const curlTemplateBody = `((?:[a-z]{1,16}[_-]){0,3}?)(?:token|(?:secret[_-])?key|secret|credential)s?`
+
+// reUpperSnakeIdent matches uppercase constant references.
 var (
 	reUpperSnakeIdent = regexp.MustCompile(`^[A-Z][A-Z0-9]*_[A-Z0-9_]+$`)
 	reGoSumHash       = regexp.MustCompile(`^h1:[A-Za-z0-9+/]{40,46}=$`)
 	reLockIntegrity   = regexp.MustCompile(`^(?:sha(?:1|256|384|512)-[A-Za-z0-9+/=]{20,}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}|h1:[A-Za-z0-9+/]{40,46}=)$`)
+
+	reCurlAuthTemplate = regexp.MustCompile(`^(?:` +
+		`(?:your|example|placeholder|sample|dummy|fake|replace[_-]with)[_-]` + curlTemplateBody +
+		`|(?:(?:your|insert)[_-])?` + curlTemplateBody + `[_-]here` +
+		`|` + curlTemplateBody + `[_-](?:placeholder|example)` +
+		`|changeme|change[_-]me|replace[_-]me|placeholder|redacted)$`)
+
+	// reLoginDBusObjectPath validates D-Bus object path grammar under /org/freedesktop/login1.
+	reLoginDBusObjectPath = regexp.MustCompile(`^/org/freedesktop/login1(?:/[A-Za-z0-9_]+)*$`)
+	reLoginDBusCallPrefix = regexp.MustCompile(`^Login[ \t]*\(`)
+
+	// reGenericPasswordCallArg1 extracts the first argument from Betterleaks' generic-password call branch.
+	reGenericPasswordCallArg1 = regexp.MustCompile(`(?i)^(?:login|log_in|authenticate)[ \t]*\([ \t]*([^,()\r\n]{1,250})[ \t]*,`)
+
+	// reCorroboratedAuthArg detects explicit identity context in the first argument of a login/auth call.
+	reCorroboratedAuthArg = regexp.MustCompile(`(?:(?i)(?:^|[^a-z0-9])(?:user(?:[_.-]?name)?|account|email|uid|login[_.-]?name|passwd|password|creds?|credentials?)(?:$|[^a-z0-9])|(?:userName|userEmail|userId|accountId|accountName|emailAddr|emailAddress|loginName))`)
+	reEmailArgLiteral     = regexp.MustCompile(`^["'` + "`" + `][^@\s"'` + "`" + `]+@[^@\s"'` + "`" + `]+\.[^@\s"'` + "`" + `]+["'` + "`" + `]$`)
 )
+
+func isLoginDBusObjectPath(full, val string) bool {
+	return reLoginDBusObjectPath.MatchString(val) && reLoginDBusCallPrefix.MatchString(strings.TrimSpace(full))
+}
+
+// isAmbiguousBetterleaksFinding classifies uncorroborated generic-password
+// function-call arguments while raw Betterleaks metadata is still available.
+// Explicit credential assignments, generic-api-key, credential URIs, curl headers,
+// and all provider-specific rules remain strong (ambiguous == false).
+func isAmbiguousBetterleaksFinding(rf blreport.Finding) bool {
+	if rf.RuleID != "generic-password" {
+		return false
+	}
+	if strings.EqualFold(rf.Confidence, "high") || len(rf.ComponentSets) > 0 {
+		return false
+	}
+	m := reGenericPasswordCallArg1.FindStringSubmatch(strings.TrimSpace(rf.Match.Full))
+	if m == nil {
+		return false
+	}
+	arg1 := strings.TrimSpace(m[1])
+	return !reCorroboratedAuthArg.MatchString(arg1) && !reEmailArgLiteral.MatchString(arg1)
+}
 
 var lockfileBasenames = map[string]bool{
 	"go.sum":            true,
@@ -128,6 +172,25 @@ func isUnquotedConstantRef(val, full string) bool {
 	return true
 }
 
+func isCurlAuthTemplate(lowVal string) bool {
+	m := reCurlAuthTemplate.FindStringSubmatch(lowVal)
+	if m == nil {
+		return false
+	}
+	// Reject a complete marker or credential embedded in the service name.
+	// "secret key" is a single credential type.
+	for _, service := range m[1:] {
+		for _, word := range strings.FieldsFunc(service, func(r rune) bool { return r == '_' || r == '-' }) {
+			switch word {
+			case "your", "example", "placeholder", "sample", "dummy", "fake", "here", "insert", "replace", "with",
+				"token", "tokens", "key", "keys", "credential", "credentials", "secret", "secrets":
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func isObviousPlaceholder(f blreport.Finding, location string) bool {
 	val := strings.TrimSpace(f.Match.Value)
 	if val == "" {
@@ -136,7 +199,14 @@ func isObviousPlaceholder(f blreport.Finding, location string) bool {
 	lowVal := strings.ToLower(val)
 
 	switch f.RuleID {
+	case "curl-auth-header":
+		// Only exempt anchored clear documentation template placeholders.
+		return isCurlAuthTemplate(lowVal)
 	case "generic-api-key", "generic-password":
+		// The logind D-Bus proxy takes a bus name and a validated object path.
+		if f.RuleID == "generic-password" && isLoginDBusObjectPath(f.Match.Full, val) {
+			return true
+		}
 		if reGoSumHash.MatchString(val) || reGoSumHash.MatchString(strings.TrimSpace(f.Match.Full)) {
 			return true
 		}
@@ -227,6 +297,7 @@ func scanBetterleaks(text, location, commit string, profile Profile) ([]Finding,
 			Fingerprint: fp,
 			Redacted:    "<REDACTED:SECRET>",
 			Source:      "betterleaks",
+			ambiguous:   isAmbiguousBetterleaksFinding(rf),
 		})
 	}
 	return out, nil

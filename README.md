@@ -162,6 +162,8 @@ Register the plugin directory in `~/.config/opencode/opencode.json`:
 
 Verified loopback providers (`127.0.0.1` / `localhost` / `[::1]`) bypass LLM-facing checks (`prompt`, local `read`, local `shell`, loopback `http.request`) while **always guarding external-egress tools** (`websearch`, non-loopback `webfetch`, cloud `subagent` delegation, remote non-loopback MCP servers, and outbound `curl`/`wget`/`scp`/`rsync`/`gh`/`nc` shell commands). Cloud sessions and cloud subagents enforce full prompt, tool, shell, output-redaction, and outbound `http.request` checks (fail-closed on scanner/transport errors; `EGRESS_GUARD_FAIL_OPEN=1` overrides transport errors only).
 
+With `taint_on_ingest` enabled, a local tool's path can ground the session only when a read of a protected file returns nonempty content and OpenCode reports `tool_status: "completed"`. Failed reads, empty results, missing status, writes, and metadata queries do not ground by path. The guard still scans returned text, partial output, and errors for sensitive content. Explicit prompt attachments remain protected. Reload the plugin after an upgrade so it reports the tool status.
+
 </details>
 
 <details>
@@ -258,11 +260,11 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 
 **Operator recovery & single-session bypass:**
 - Launch any harness without egress hooks for one session: `EGRESS_GUARD_DISABLED=1 agy` (works across all supported harnesses; intentionally ignored by Git hooks — use `--no-verify` for manual Git overrides).
-- Pause or disable all coding-agent hooks temporarily via CLI (`egress-guard pause [--for 15m|1h]`, `egress-guard resume`) or directly from the Linux tray applet (Git hooks always remain active; agents cannot invoke `pause`/`resume` or touch `paused.json`).
+- Pause or disable all coding-agent hooks temporarily via CLI (`egress-guard pause [--for 15m|1h]`, `egress-guard resume`) or directly from the Linux tray applet. Git hooks remain active. Agents can check `egress-guard pause --status` with optional `--json`. Only the operator can pause or resume enforcement.
 - Narrow overrides: `EGRESS_GUARD_NO_PRIVATE=1` skips `pii-private.toml` only.
 - **Session locks & egress circuit-breaker (`egress-guard unlock`):**
   - **Quarantined** (Antigravity / Claude Code): locks the next cloud turn when unsent transcript history still holds a blocked prompt or leaked output (start `/new` or `/clear`).
-  - **Grounded** (`taint_on_ingest = true`, `ground_on_tripwire = true`): grounds outbound network tools (`websearch`, `webfetch`, cloud `subagent`, remote MCPs, outbound `curl`/`scp`/`gh`) after a local session reads sensitive data or any session trips an outbound block, while local tools keep working normally.
+  - **Grounded** (`taint_on_ingest = true`, `ground_on_tripwire = true`) sessions can continue using local tools. The guard restricts outbound network tools after a local session ingests sensitive data or an outbound operation attempts to send it.
   - Inspect or clear either lock in one command: `egress-guard unlock` (or `--json`), `egress-guard unlock [--harness NAME] [--mode quarantined|grounded] <session-id>`, or `egress-guard unlock --all`.
 - Inspect recent blocks with `egress-guard events [-n 20] [--verbose] [--json] [--clear]`. Blocked user prompts are logged as silent `audit_only` entries (no desktop toast, no retry-escalation increment, and no red tray alert). Confirmation prompts stay in the harness and do not count toward retry alerts.
 - Investigate any recorded incident or locked session in a fresh, read-only interactive agent chat via `egress-guard investigate [--latest | --event-id ID | --session-id ID] [--harness NAME] [--model MODEL] [--print-prompt | --print-diagnostic | --print-argv | --probe]`. Configure defaults in `policy.toml` (`investigate_harness`, `investigate_model`, `investigate_workdir`, `investigate_command`).
@@ -272,9 +274,9 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 - **Desktop notifications & retry-loop alerts:** Autonomous tool denials (`PreToolUse`/`PostToolUse`/OpenCode/Pi) and Git hook blocks fire non-blocking, strictly sanitized desktop alerts (`notify-send` on Linux, `osascript` on macOS, or custom `notify_command` receiving sanitized JSON with `window_id` for click-to-focus WM bridges). Never echoes raw secrets, commands, or full paths, suppresses duplicates with a 30s cooldown, escalates to **`critical`** urgency on 3+ blocks in the same workspace within 5 minutes, and stays silent in SSH/CI (`notify = "off"` or `EGRESS_GUARD_NO_NOTIFY=1` disables).
 - **Portable Linux system tray applet** ([egress-guard-tray.py](integrations/tray/egress-guard-tray.py), [systemd example](examples/egress-guard-tray.service.example)):
   - 4-state shield icon (**Armed** / **Paused** / **Locked** / **Recent Alert**), auto-selecting GTK3 `StatusIcon` (X11/i3bar/XFCE/Polybar) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
-  - Top-level **Pause / Disable Guard** submenu (`15m`, `1h`, or until re-enabled) with one-click **Resume Protection** when paused (auto-reverts on timed expiry; Git hooks stay active).
-  - Groups `QUARANTINED` and `EGRESS GROUNDED` sessions with fixed-vocabulary summaries, compact top-level and overflow row caps with bounded label widths, and coalesced `RECENT BLOCKS`.
-  - Open any recent block or locked session submenu (works on both X11 and Wayland/SNI) to see a plain-English explanation, typed inspection cause and latency, one-click **`Investigate with <Harness>`** (opens a fresh read-only diagnostic chat in your terminal), **`Jump to Window · Workspace N`** (`i3`/`sway`/`wmctrl`) or **`Open Session in Terminal`**, **`Copy Diagnostic Summary`** (shareable fixed-vocabulary JSON), and scoped **`Unlock Egress`** / **`Clear Quarantine`**.
+  - **Pause Protection** for 15 minutes, 1 hour, or until you choose **Resume Protection**. Git hooks stay active. **Quit Applet** closes only the tray UI.
+  - A single lock opens directly from the main menu. **Locked Sessions** groups multiple locks with quarantined sessions first. Open a session to see the reason, jump to its window or terminal, investigate it, or clear that specific lock.
+  - **Recent Blocks** groups repeated events. Open a block to see the explanation and inspection details, investigate in a fresh read-only chat, or copy a diagnostic summary. **Clear Recent Events** is at the bottom of this submenu. Empty sections stay hidden.
 
 ---
 
@@ -289,9 +291,10 @@ Its design prioritizes effective protection with low friction for ordinary devel
 - Block recognized secrets, configured private canaries, and high-confidence sensitive data at supported inspection boundaries.
 - Protect concrete credential files, private key material, and operator-controlled guard state.
 - Inspect explicit document reads, attachments, uploads, and outbound payloads using bounded resource budgets.
-- Preserve session quarantine where a harness retains sensitive history, and ground external egress after confirmed sensitive ingestion or an outbound policy violation.
-- Keep ordinary local discovery, configuration, debugging, and build operations usable.
-- Treat incomplete inspection separately from detected sensitive content. An incomplete operation may require confirmation or denial without automatically grounding the entire session.
+- Quarantine retained sensitive history in Antigravity and Claude Code. Ground external tools only for confirmed sensitive ingestion (such as a completed nonempty read of a protected file) or a disclosure attempt tied to a specific outbound operation. Denying a local read in the same shell command as an unrelated network request does not ground the session.
+- Treat a password-like function argument without corroborating evidence as ambiguous. Allow it in local commands and edits. Withhold it from cloud prompts, attachments, tool results and outbound requests (`policy.ambiguous`). Ambiguity alone never grounds a session. Git and CLI scans remain strict.
+- Keep ordinary local discovery, configuration, debugging, and build operations usable (including standalone CLI version/help checks, pure Python network import/version introspection, `git check-ignore`, and literal `Path(...).exists()` checks).
+- Report unresolved broad shell wildcards as incomplete inspection (`shell.glob_unresolved`). The harness may ask for confirmation or deny the operation. Incomplete inspection alone never grounds the session.
 
 ### Deliberately excluded heuristics
 
@@ -323,7 +326,7 @@ Use environment isolation, least-privilege credentials, and enforced network iso
 
 ```bash
 go test -race -v ./...
-./scripts/redteam_harness.py   # 126-probe zero-egress bwrap adversarial suite (requires bubblewrap + node)
+./scripts/redteam_harness.py   # zero-egress bwrap integration suite (requires bubblewrap + node)
 ```
 
 ## License

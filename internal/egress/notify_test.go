@@ -337,4 +337,30 @@ func TestStructuredEventTelemetryAndRotation(t *testing.T) {
 	if _, err := os.Stat(eng.eventsLogPath() + ".1"); !os.IsNotExist(err) {
 		t.Fatalf("expected ClearEvents to remove rotated .1 file")
 	}
+
+	// 3. New sanitized reason codes (policy.ambiguous, shell.glob_unresolved) preserve in diagnostics & explanations.
+	for _, tc := range []struct {
+		code string
+		want string
+	}{
+		{ReasonPolicyAmbiguous, "ambiguous"},
+		{ReasonShellGlobUnresolved, "wildcard"},
+	} {
+		ev := NotifyEvent{
+			ID:         "abcdef0123456789abcdef0123456789",
+			Timestamp:  time.Now().UTC().Format(time.RFC3339Nano),
+			Harness:    "Codex",
+			Event:      "PreToolUse",
+			Decision:   "deny",
+			Rules:      []string{tc.code},
+			ReasonCode: tc.code,
+		}
+		diag := ev.ToShareableDiagnostic()
+		if diag.ReasonCode != tc.code {
+			t.Errorf("ToShareableDiagnostic dropped reason code %q -> %q", tc.code, diag.ReasonCode)
+		}
+		if !strings.Contains(strings.ToLower(diag.Explanation), tc.want) {
+			t.Errorf("ExplainEvent(%q) = %q, want substring %q", tc.code, diag.Explanation, tc.want)
+		}
+	}
 }

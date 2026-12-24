@@ -13,11 +13,20 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
+const maxNetworkInspectDepth = 2
+
 var (
 	reLoopbackURL      = regexp.MustCompile(`(?i)^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$|\?)`)
 	reInlineNetworkAPI = regexp.MustCompile(`(?i)\b(?:urllib|requests|httpx|aiohttp|http\.client|socket\.create_connection|socket\.socket|fetch\s*\(|http\.request|https\.request|net::http|curl_exec|lwp::|got\s*\(|axios\.)`)
-	reInlineLoopback   = regexp.MustCompile(`(?i)https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?`)
 	reInlineAnyHTTP    = regexp.MustCompile(`(?i)https?://[^\s'"]+`)
+	pyNetMods          = map[string]bool{
+		"requests": true, "httpx": true, "aiohttp": true,
+		"urllib": true, "urllib.request": true, "urllib.parse": true, "urllib.error": true,
+		"urllib3": true, "http": true, "http.client": true, "socket": true, "ssl": true,
+	}
+	rePyImportItem = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_.]*)(?:\s+as\s+([A-Za-z_][A-Za-z0-9_]*))?$`)
+	rePyFromImport = regexp.MustCompile(`^from\s+([A-Za-z_][A-Za-z0-9_.]*)\s+import\s+(.+)$`)
+	rePyPrintVer   = regexp.MustCompile(`^print\(\s*([^()]+?)\s*\)$`)
 )
 
 func isLoopbackURLString(s string) bool {
@@ -156,10 +165,11 @@ func (e *Engine) inspectUploadFile(ctx context.Context, cwd, cmdBase, rawArg str
 }
 
 func unwrapShellCommandWords(args []*syntax.Word) (string, []string) {
-	return unwrapShellPrefixes(args, true)
+	cmd, rest, _ := unwrapShellPrefixesWithWords(args)
+	return cmd, rest
 }
 
-func unwrapShellPrefixes(args []*syntax.Word, unwrapEnv bool) (string, []string) {
+func unwrapShellPrefixesWithWords(args []*syntax.Word) (string, []string, []*syntax.Word) {
 	words := make([]string, 0, len(args))
 	for _, w := range args {
 		words = append(words, evalShellWord(w))
@@ -203,9 +213,6 @@ func unwrapShellPrefixes(args []*syntax.Word, unwrapEnv bool) (string, []string)
 			}
 			continue
 		case "env":
-			if !unwrapEnv {
-				break
-			}
 			idx++
 			for idx < len(words) && (strings.HasPrefix(words[idx], "-") || strings.Contains(words[idx], "=")) {
 				idx++
@@ -215,9 +222,9 @@ func unwrapShellPrefixes(args []*syntax.Word, unwrapEnv bool) (string, []string)
 		break
 	}
 	if idx >= len(words) {
-		return "", nil
+		return "", nil, nil
 	}
-	return strings.ToLower(filepath.Base(words[idx])), words[idx+1:]
+	return strings.ToLower(filepath.Base(words[idx])), words[idx+1:], args[idx+1:]
 }
 
 func isHTTPClientCmd(cmdBase string) bool {
@@ -228,13 +235,45 @@ func isHTTPClientCmd(cmdBase string) bool {
 	return false
 }
 
-func isAlwaysNetworkEgressCmd(cmdBase string, args []string) bool {
+func isStandaloneVersionOrHelpCmd(cmdBase string, args []string) bool {
+	if len(args) != 1 {
+		return false
+	}
+	a := args[0]
 	switch cmdBase {
-	case "scp", "rsync", "sftp", "ftp", "nc", "ncat", "netcat", "socat", "telnet",
+	case "gh", "glab", "gcloud", "az", "rclone":
+		return a == "--version" || a == "version" || a == "--help" || a == "-h" || a == "help"
+	case "aws":
+		return a == "--version" || a == "--help" || a == "help"
+	case "curl", "wget", "rsync":
+		return a == "--version" || a == "-V" || a == "--help" || a == "-h"
+	case "ssh":
+		return a == "-V"
+	}
+	return false
+}
+
+// directNetworkCommand is shared by grounded-session decisions, pipeline
+// source inspection, and the actual payload scanner.
+func directNetworkCommand(cmdBase string, args []string) bool {
+	if isStandaloneVersionOrHelpCmd(cmdBase, args) {
+		return false
+	}
+	if isHTTPClientCmd(cmdBase) {
+		return !isStrictlyLoopbackHTTPCommand(cmdBase, args)
+	}
+	if cmdBase == "scp" || cmdBase == "rsync" {
+		return !isStrictlyLoopbackRemoteTransfer(args)
+	}
+	switch cmdBase {
+	case "sftp", "ftp", "nc", "ncat", "netcat", "socat", "telnet",
 		"gh", "glab", "aws", "gcloud", "az", "rclone", "s3cmd", "gsutil",
 		"sendmail", "msmtp", "mail", "mailx", "ssh", "fly", "vercel", "netlify", "wrangler", "twine":
 		return true
 	case "npm", "pnpm", "yarn", "cargo", "docker", "podman":
+		if len(args) == 2 && (args[0] == "publish" || args[0] == "push") && (args[1] == "--help" || args[1] == "-h") {
+			return false
+		}
 		for _, a := range args {
 			if a == "publish" || a == "push" {
 				return true
@@ -244,31 +283,62 @@ func isAlwaysNetworkEgressCmd(cmdBase string, args []string) bool {
 	return false
 }
 
-func isStrictlyLoopbackHTTPCommand(args []string) bool {
+func isStrictlyLoopbackHTTPCommand(cmdBase string, args []string) bool {
 	foundURL := false
+	endFlags := false
 	for i := 0; i < len(args); i++ {
 		a := strings.TrimSpace(args[i])
 		if a == "" {
 			continue
 		}
-		// Reject if an external proxy is specified.
-		if a == "-x" || a == "--proxy" || a == "--socks5" || a == "--socks5-hostname" {
-			if i+1 < len(args) && !isLoopbackURLString(args[i+1]) {
-				return false
-			}
-			i++
+		if !endFlags && a == "--" {
+			endFlags = true
 			continue
 		}
-		if strings.HasPrefix(a, "-") {
-			// Skip value of flags that take an argument (not a target URL).
-			switch a {
-			case "-X", "--request", "-H", "--header", "-d", "--data", "--data-binary", "--data-raw",
-				"--data-urlencode", "-F", "--form", "--form-string", "-T", "--upload-file",
-				"-o", "--output", "-u", "--user", "-A", "--user-agent", "-b", "--cookie", "-c", "--cookie-jar",
-				"--max-time", "-m", "--connect-timeout", "--post-data", "--post-file", "-O":
-				i++
+		if !endFlags {
+			flagName, flagVal, hasEq := strings.Cut(a, "=")
+			switch flagName {
+			case "-K", "--config", "--resolve", "--connect-to", "--doh-url", "--preproxy",
+				"--socks4", "--socks4a", "--http-proxy", "--https-proxy", "--ftp-proxy":
+				return false
+			case "-x", "--proxy", "--socks5", "--socks5-hostname", "--url":
+				if !hasEq {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					flagVal = args[i]
+				}
+				if !isLoopbackURLString(flagVal) {
+					return false
+				}
+				foundURL = foundURL || flagName == "--url"
+				continue
 			}
-			continue
+			if strings.HasPrefix(a, "-K") && len(a) > 2 {
+				return false
+			}
+			if strings.HasPrefix(a, "-x") && len(a) > 2 {
+				if !isLoopbackURLString(a[2:]) {
+					return false
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				// Skip value of flags that take an argument (not a target URL).
+				switch a {
+				case "-X", "--request", "-H", "--header", "-d", "--data", "--data-binary", "--data-raw",
+					"--data-urlencode", "-F", "--form", "--form-string", "-T", "--upload-file",
+					"-o", "--output", "-u", "--user", "-A", "--user-agent", "-b", "--cookie", "-c", "--cookie-jar",
+					"--max-time", "-m", "--connect-timeout", "--post-data", "--post-file":
+					i++
+				case "-O":
+					if cmdBase == "wget" {
+						i++
+					}
+				}
+				continue
+			}
 		}
 		// Positional target: must be an explicit loopback HTTP(S) URL (not a variable or bare external host).
 		if !isLoopbackURLString(a) {
@@ -374,8 +444,13 @@ func extractCurlAndWgetUploadPaths(cmdBase string, args []string) []string {
 	return paths
 }
 
-func extractTransferSourcePaths(args []string) []string {
-	var posArgs []string
+type transferSourceEntry struct {
+	raw  string
+	word *syntax.Word
+}
+
+func extractTransferSourceEntries(args []string, words []*syntax.Word) []transferSourceEntry {
+	var posArgs []transferSourceEntry
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if strings.HasPrefix(a, "-") {
@@ -384,21 +459,199 @@ func extractTransferSourcePaths(args []string) []string {
 			}
 			continue
 		}
-		posArgs = append(posArgs, a)
+		posArgs = append(posArgs, transferSourceEntry{raw: a, word: words[i]})
 	}
 	if len(posArgs) < 2 {
 		return nil
 	}
-	var srcs []string
+	var srcs []transferSourceEntry
 	for _, src := range posArgs[:len(posArgs)-1] {
-		if !strings.Contains(src, ":") {
+		if !strings.Contains(src.raw, ":") {
 			srcs = append(srcs, src)
 		}
 	}
 	return srcs
 }
 
-func nodeHasNonLoopbackNetworkCall(node syntax.Node) bool {
+// isPurePythonNetworkIntrospection matches only bounded pure Python network
+// library import/from-import statements with optional print(<mod>.__version__)
+// (including import aliases). Any other call, attribute, or module returns false.
+func isPurePythonNetworkIntrospection(code string) bool {
+	code = strings.TrimSpace(code)
+	if code == "" || len(code) > 512 {
+		return false
+	}
+	mods := map[string]bool{}
+	vers := map[string]bool{}
+	sawImport := false
+	for _, raw := range strings.FieldsFunc(code, func(r rune) bool { return r == ';' || r == '\n' || r == '\r' }) {
+		stmt := strings.TrimSpace(raw)
+		if stmt == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(stmt, "import "):
+			for _, part := range strings.Split(stmt[len("import "):], ",") {
+				m := rePyImportItem.FindStringSubmatch(strings.TrimSpace(part))
+				if m == nil || !pyNetMods[m[1]] {
+					return false
+				}
+				sawImport = true
+				if m[2] != "" {
+					mods[m[2]] = true
+				} else {
+					mods[m[1]] = true
+					if top, _, ok := strings.Cut(m[1], "."); ok {
+						mods[top] = true
+					}
+				}
+			}
+		case strings.HasPrefix(stmt, "from "):
+			fm := rePyFromImport.FindStringSubmatch(stmt)
+			if fm == nil || !pyNetMods[fm[1]] {
+				return false
+			}
+			for _, part := range strings.Split(fm[2], ",") {
+				m := rePyImportItem.FindStringSubmatch(strings.TrimSpace(part))
+				if m == nil || strings.Contains(m[1], ".") {
+					return false
+				}
+				alias := m[1]
+				if m[2] != "" {
+					alias = m[2]
+				}
+				if m[1] == "__version__" {
+					vers[alias] = true
+				} else if pyNetMods[fm[1]+"."+m[1]] {
+					mods[alias] = true
+				} else {
+					return false
+				}
+				sawImport = true
+			}
+		default:
+			pm := rePyPrintVer.FindStringSubmatch(stmt)
+			if pm == nil {
+				return false
+			}
+			for _, arg := range strings.Split(pm[1], ",") {
+				a := strings.TrimSpace(arg)
+				if vers[a] {
+					continue
+				}
+				if mod, ok := strings.CutSuffix(a, ".__version__"); ok && mods[mod] {
+					continue
+				}
+				return false
+			}
+		}
+	}
+	return sawImport
+}
+
+func isInlineCodeLoopbackOnly(code string) bool {
+	urls := reInlineAnyHTTP.FindAllString(code, -1)
+	if len(urls) == 0 {
+		return false
+	}
+	for _, u := range urls {
+		if !isLoopbackURLString(u) {
+			return false
+		}
+	}
+	return true
+}
+
+func inlineCodeArgs(cmdBase string, args []string) []string {
+	switch cmdBase {
+	case "python", "python3", "node", "ruby", "perl", "php":
+	default:
+		return nil
+	}
+	isPython := cmdBase == "python" || cmdBase == "python3"
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if isPython && a == "-m" {
+			break
+		}
+		if (a == "-c" || a == "-e" || a == "-r") && i+1 < len(args) {
+			out = append(out, args[i+1])
+			if isPython && a == "-c" {
+				break
+			}
+			i++
+			continue
+		}
+		if isPython && strings.HasPrefix(a, "-c") && len(a) > 2 {
+			out = append(out, a[2:])
+			break
+		}
+		if (cmdBase == "node" || cmdBase == "ruby" || cmdBase == "perl") && strings.HasPrefix(a, "-e") && len(a) > 2 {
+			out = append(out, a[2:])
+		}
+		if cmdBase == "php" && strings.HasPrefix(a, "-r") && len(a) > 2 {
+			out = append(out, a[2:])
+		}
+	}
+	return out
+}
+
+func inlineCodeHasOutboundNetwork(cmdBase, code string) bool {
+	if !reInlineNetworkAPI.MatchString(code) {
+		return false
+	}
+	if (cmdBase == "python" || cmdBase == "python3") && isPurePythonNetworkIntrospection(code) {
+		return false
+	}
+	return !isInlineCodeLoopbackOnly(code)
+}
+
+func unparseableOutboundToken(cmdLine string) string {
+	low := strings.ToLower(cmdLine)
+	for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
+		if strings.Contains(low, tok) {
+			return tok
+		}
+	}
+	return ""
+}
+
+func callHasOutboundNetworkDepth(cmdBase string, args []string, depth int) bool {
+	if directNetworkCommand(cmdBase, args) {
+		return true
+	}
+	if depth < maxNetworkInspectDepth {
+		if cmdBase == "eval" && len(args) > 0 {
+			if shellCommandHasOutboundNetworkDepth(strings.Join(args, " "), depth+1) {
+				return true
+			}
+		}
+		if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
+			for i := 0; i < len(args); i++ {
+				if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
+					if shellCommandHasOutboundNetworkDepth(args[i+1], depth+1) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	for _, code := range inlineCodeArgs(cmdBase, args) {
+		if inlineCodeHasOutboundNetwork(cmdBase, code) {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeHasOutboundNetworkDepth(node syntax.Node, depth int) bool {
+	if depth > maxNetworkInspectDepth {
+		return false
+	}
 	found := false
 	syntax.Walk(node, func(n syntax.Node) bool {
 		if found {
@@ -409,21 +662,7 @@ func nodeHasNonLoopbackNetworkCall(node syntax.Node) bool {
 			return true
 		}
 		cmdBase, args := unwrapShellCommandWords(ce.Args)
-		if cmdBase == "" {
-			return true
-		}
-		if isHTTPClientCmd(cmdBase) && !isStrictlyLoopbackHTTPCommand(args) {
-			found = true
-			return false
-		}
-		if cmdBase == "scp" || cmdBase == "rsync" {
-			if !isStrictlyLoopbackRemoteTransfer(args) {
-				found = true
-				return false
-			}
-			return true
-		}
-		if isAlwaysNetworkEgressCmd(cmdBase, args) {
+		if callHasOutboundNetworkDepth(cmdBase, args, depth) {
 			found = true
 			return false
 		}
@@ -439,77 +678,15 @@ func shellCommandHasOutboundNetwork(cmdLine string) bool {
 }
 
 func shellCommandHasOutboundNetworkDepth(cmdLine string, depth int) bool {
-	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
+	if strings.TrimSpace(cmdLine) == "" || depth > maxNetworkInspectDepth {
 		return false
 	}
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	prog, err := parser.Parse(strings.NewReader(cmdLine), "cmd")
 	if err != nil {
-		low := strings.ToLower(cmdLine)
-		for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
-			if strings.Contains(low, tok) {
-				return true
-			}
-		}
-		return false
+		return unparseableOutboundToken(cmdLine) != ""
 	}
-	if nodeHasNonLoopbackNetworkCall(prog) {
-		return true
-	}
-	found := false
-	syntax.Walk(prog, func(n syntax.Node) bool {
-		if found {
-			return false
-		}
-		ce, ok := n.(*syntax.CallExpr)
-		if !ok || len(ce.Args) == 0 {
-			return true
-		}
-		cmdBase, args := unwrapShellCommandWords(ce.Args)
-		if cmdBase == "eval" && len(args) > 0 {
-			if shellCommandHasOutboundNetworkDepth(strings.Join(args, " "), depth+1) {
-				found = true
-				return false
-			}
-		}
-		if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
-			for i := 0; i < len(args); i++ {
-				if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
-					if shellCommandHasOutboundNetworkDepth(args[i+1], depth+1) {
-						found = true
-						return false
-					}
-				}
-			}
-		}
-		if cmdBase == "python" || cmdBase == "python3" || cmdBase == "node" || cmdBase == "ruby" || cmdBase == "perl" || cmdBase == "php" {
-			for i := 0; i < len(args); i++ {
-				if (args[i] == "-c" || args[i] == "-e" || args[i] == "-r") && i+1 < len(args) {
-					code := args[i+1]
-					if !reInlineNetworkAPI.MatchString(code) {
-						continue
-					}
-					urls := reInlineAnyHTTP.FindAllString(code, -1)
-					if len(urls) > 0 {
-						allLoop := true
-						for _, u := range urls {
-							if !reInlineLoopback.MatchString(u) {
-								allLoop = false
-								break
-							}
-						}
-						if allLoop {
-							continue
-						}
-					}
-					found = true
-					return false
-				}
-			}
-		}
-		return true
-	})
-	return found
+	return nodeHasOutboundNetworkDepth(prog, depth)
 }
 
 // inspectShellNetworkEgress inspects a shell command for outbound network exfiltration
@@ -520,15 +697,20 @@ func (e *Engine) inspectShellNetworkEgress(cwd, cmdLine string) (string, string,
 }
 
 func (e *Engine) inspectShellNetworkEgressDetailed(cwd, cmdLine string) (string, string, []Finding, EventMeta) {
-	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
 	defer cancel()
+	return e.inspectShellNetworkEgressWithContextDetailed(ctx, cwd, cmdLine, newMediaDedupCache())
+}
+
+func (e *Engine) inspectShellNetworkEgressWithContextDetailed(ctx context.Context, cwd, cmdLine string, dedup *mediaDedupCache) (string, string, []Finding, EventMeta) {
+	start := time.Now()
 	var blocked []Finding
 	incomplete := false
 	incompleteReason := ""
 	var diag inspectDiag
-	e.inspectShellNetworkEgressDepth(ctx, cwd, cmdLine, 0, newMediaDedupCache(), &blocked, &incomplete, &incompleteReason, &diag)
+	e.inspectShellNetworkEgressDepth(ctx, cwd, cmdLine, 0, dedup, &blocked, &incomplete, &incompleteReason, &diag)
 	elapsed := time.Since(start).Milliseconds()
+	blocked = dedupeFindings(blocked)
 	if len(blocked) > 0 {
 		m := diag.blockMeta
 		m.ElapsedMS = elapsed
@@ -545,7 +727,7 @@ func (e *Engine) inspectShellNetworkEgressDetailed(cwd, cmdLine string) (string,
 }
 
 func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLine string, depth int, dedup *mediaDedupCache, blocked *[]Finding, incomplete *bool, incompleteReason *string, diag *inspectDiag) {
-	if strings.TrimSpace(cmdLine) == "" || depth > 2 {
+	if strings.TrimSpace(cmdLine) == "" || depth > maxNetworkInspectDepth {
 		return
 	}
 	addTamperBlock := func(cmdBase, desc, raw string) {
@@ -567,47 +749,64 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 	if err != nil {
 		// Unparseable shell command: still guard tamper & obvious network clients.
 		low := strings.ToLower(cmdLine)
-		if isGuardStatePath(low) || strings.Contains(low, "egress-guard unlock") || strings.Contains(low, "egress-guard allow") || strings.Contains(low, "egress-guard pause") {
+		tamperPath := false
+		for _, f := range strings.Fields(cmdLine) {
+			tok := strings.Trim(f, `"'`+"`"+`;()<>|&`)
+			if e.isGuardStatePath(cwd, tok) {
+				tamperPath = true
+				break
+			}
+		}
+		if tamperPath || strings.Contains(low, "egress-guard unlock") || strings.Contains(low, "egress-guard allow") || strings.Contains(low, "egress-guard pause") {
 			addTamperBlock("egress-guard", "Agent shell command may not tamper with egress-guard state", "egress-guard-state")
 			return
 		}
-		for _, tok := range []string{"curl ", "wget ", "scp ", "rsync ", "gh ", "nc ", "ncat ", "http://", "https://"} {
-			if strings.Contains(low, tok) {
-				before := len(*blocked)
-				e.scanStringWithURLDecodeOpts(cwd, "shell-egress", cmdLine, true, blocked)
-				if len(*blocked) > before {
-					diag.recordBlock(strings.TrimSpace(tok), "", 0, false)
-				}
-				break
+		if tok := unparseableOutboundToken(cmdLine); tok != "" {
+			before := len(*blocked)
+			e.scanStringWithURLDecodeOpts(cwd, "shell-egress", cmdLine, true, blocked)
+			if len(*blocked) > before {
+				diag.recordBlock(strings.TrimSpace(tok), "", 0, false)
 			}
 		}
 		return
 	}
 
+	resolveRelativeGlobs := depth == 0 && strings.ContainsAny(cmdLine, "*?[") && !shellMayChangeDir(prog)
 	inspectSourceNode := func(src syntax.Node) {
 		// Scan literal command text in upstream pipe stage and inspect any local files it reads.
 		var sb strings.Builder
 		_ = syntax.NewPrinter().Print(&sb, src)
 		e.scanStringWithURLDecodeOpts(cwd, "shell-egress-pipe", sb.String(), true, blocked)
+		xargsUpstream := collectXargsUpstreamNodes(src)
 		syntax.Walk(src, func(sub syntax.Node) bool {
 			switch sn := sub.(type) {
 			case *syntax.Redirect:
 				if sn.Word != nil && (sn.Op == syntax.RdrIn || sn.Op == syntax.RdrInOut) {
-					e.inspectUploadFile(ctx, cwd, "", evalShellWord(sn.Word), dedup, blocked, incomplete, incompleteReason, diag)
+					e.checkShellFileArg(ctx, cwd, "", evalShellWord(sn.Word), "shell-egress", shellReadUpload, false, nil, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 			case *syntax.CallExpr:
 				if len(sn.Args) == 0 {
 					return true
 				}
-				cb, cargs := unwrapShellCommandWords(sn.Args)
-				if cb == "echo" || cb == "printf" {
+				cb, cargs, tailWords := unwrapShellPrefixesWithWords(sn.Args)
+				if cb == "" {
 					return true
 				}
-				for _, a := range cargs {
-					if strings.HasPrefix(a, "-") {
-						continue
+				pipedToXargs := xargsUpstream[sn]
+				archiveSkip, archiveIdx, archiveMembers := parseArchiveCmd(cb, cargs)
+				metadataOnly := isMetadataOnlyShellCmd(cb, cargs, pipedToXargs) || archiveSkip
+				for _, item := range shellOperands(cb, cargs, tailWords, pipedToXargs) {
+					mode := shellReadUpload
+					if metadataOnly || item.pathOnly {
+						mode = shellReadPathOnly
 					}
-					e.inspectUploadFile(ctx, cwd, cb, a, dedup, blocked, incomplete, incompleteReason, diag)
+					if mode == shellReadUpload && archiveIdx >= 0 && len(archiveMembers) > 0 && item.argIndex != archiveIdx {
+						// Member operands of unzip/tar name archive entries rather than disk files.
+						mode = shellReadPathOnly
+					}
+					knownDir := (resolveRelativeGlobs && len(sn.Args) == len(cargs)+1) || filepath.IsAbs(item.raw) || strings.HasPrefix(item.raw, "~/")
+					expand := knownDir && item.expand
+					e.checkShellFileArg(ctx, cwd, cb, item.raw, "shell-egress", mode, expand, archiveMembers, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 			}
 			return true
@@ -617,13 +816,22 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 	syntax.Walk(prog, func(node syntax.Node) bool {
 		switch n := node.(type) {
 		case *syntax.BinaryCmd:
-			if (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && nodeHasNonLoopbackNetworkCall(n.Y) {
+			if (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && nodeHasOutboundNetworkDepth(n.Y, depth) {
 				inspectSourceNode(n.X)
 			}
 
 		case *syntax.Stmt:
+			for _, r := range n.Redirs {
+				if r.Word == nil {
+					continue
+				}
+				target := evalShellWord(r.Word)
+				if e.isGuardStatePath(cwd, target) {
+					addTamperBlock("", "Agent shell command may not access egress-guard state", target)
+				}
+			}
 			// Check input redirects directly attached to a non-loopback network command (e.g. `curl -d @- https://... < secret.txt`).
-			if len(n.Redirs) > 0 && n.Cmd != nil && nodeHasNonLoopbackNetworkCall(n.Cmd) {
+			if len(n.Redirs) > 0 && n.Cmd != nil && nodeHasOutboundNetworkDepth(n.Cmd, depth) {
 				for _, r := range n.Redirs {
 					if r.Word != nil && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
 						e.inspectUploadFile(ctx, cwd, "", evalShellWord(r.Word), dedup, blocked, incomplete, incompleteReason, diag)
@@ -635,18 +843,22 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			if len(n.Args) == 0 {
 				return true
 			}
-			cmdBase, args := unwrapShellCommandWords(n.Args)
+			cmdBase, args, tailWords := unwrapShellPrefixesWithWords(n.Args)
 			if cmdBase == "" {
 				return true
 			}
 			// Anti-tamper: local models may not clear egress-guard grounding/quarantine/allowlist state.
-			if isGuardTamperSubcmd(cmdBase, args) {
+			if isGuardTamperSubcmd(cmdBase, args, n.Args) {
 				addTamperBlock(cmdBase, "Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
 				return true
 			}
 			for _, a := range args {
-				if isGuardStatePath(a) {
+				if e.isGuardStatePath(cwd, a) {
 					addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", a)
+					return true
+				}
+				if _, rhs, ok := strings.Cut(a, "="); ok && e.isGuardStatePath(cwd, rhs) {
+					addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", rhs)
 					return true
 				}
 			}
@@ -665,86 +877,66 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 			}
 
 			// Inline interpreter network exfiltration (python3 -c / node -e / etc.).
-			if cmdBase == "python" || cmdBase == "python3" || cmdBase == "node" || cmdBase == "ruby" || cmdBase == "perl" || cmdBase == "php" {
-				for i := 0; i < len(args); i++ {
-					if (args[i] == "-c" || args[i] == "-e" || args[i] == "-r") && i+1 < len(args) {
-						code := args[i+1]
-						if strings.Contains(strings.ToLower(code), "egress-grounded") {
-							addTamperBlock(cmdBase, "Inline script may not access egress-guard grounded state", cmdBase+":tamper")
-							continue
-						}
-						if !reInlineNetworkAPI.MatchString(code) {
-							continue
-						}
-						// Allow if inline script explicitly only hits loopback HTTP URLs.
-						urls := reInlineAnyHTTP.FindAllString(code, -1)
-						if len(urls) > 0 {
-							allLoop := true
-							for _, u := range urls {
-								if !reInlineLoopback.MatchString(u) {
-									allLoop = false
-									break
-								}
-							}
-							if allLoop {
-								continue
-							}
-						}
-						before := len(*blocked)
-						e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, code, true, blocked)
-						if len(*blocked) > before {
-							diag.recordBlock(cmdBase, "", 0, false)
-						}
-						for _, m := range reInlineCodeFileAccess.FindAllStringSubmatch(code, -1) {
-							if len(m) >= 2 {
-								e.inspectUploadFile(ctx, cwd, cmdBase, m[1], dedup, blocked, incomplete, incompleteReason, diag)
-							}
-						}
+			if codes := inlineCodeArgs(cmdBase, args); len(codes) > 0 {
+
+				for _, code := range codes {
+					if e.inlineCodeTargetsGuardState(cwd, code) {
+						addTamperBlock(cmdBase, "Inline script may not access egress-guard state", cmdBase+":tamper")
+						continue
+					}
+					if !inlineCodeHasOutboundNetwork(cmdBase, code) {
+						continue
+					}
+					before := len(*blocked)
+					e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, code, true, blocked)
+					if len(*blocked) > before {
+						diag.recordBlock(cmdBase, "", 0, false)
+					}
+					for _, p := range e.inlineReadPaths(cwd, code) {
+						e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
 					}
 				}
 				return true
 			}
 
-			if isHTTPClientCmd(cmdBase) {
-				if isStrictlyLoopbackHTTPCommand(args) {
-					return true
-				}
-				before := len(*blocked)
-				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
-				if len(*blocked) > before {
-					diag.recordBlock(cmdBase, "", 0, false)
-				}
-				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-					e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
-				}
+			if !directNetworkCommand(cmdBase, args) {
 				return true
 			}
 
+			scanNetworkCall := func(ce *syntax.CallExpr, cb string, cargs []string) {
+				before := len(*blocked)
+				var sb strings.Builder
+				_ = syntax.NewPrinter().Print(&sb, ce)
+				printed := sb.String()
+				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cb, printed, true, blocked)
+				joined := cb + " " + strings.Join(cargs, " ")
+				if joined != printed {
+					e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cb, joined, true, blocked)
+				}
+				if len(*blocked) > before {
+					diag.recordBlock(cb, "", 0, false)
+				}
+				syntax.Walk(ce, func(sub syntax.Node) bool {
+					if cs, ok := sub.(*syntax.CmdSubst); ok {
+						inspectSourceNode(cs)
+						return false
+					}
+					return true
+				})
+			}
+
+			scanNetworkCall(n, cmdBase, args)
 			if cmdBase == "scp" || cmdBase == "rsync" {
-				if isStrictlyLoopbackRemoteTransfer(args) {
-					return true
-				}
-				before := len(*blocked)
-				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
-				if len(*blocked) > before {
-					diag.recordBlock(cmdBase, "", 0, false)
-				}
-				for _, src := range extractTransferSourcePaths(args) {
-					e.inspectUploadFile(ctx, cwd, cmdBase, src, dedup, blocked, incomplete, incompleteReason, diag)
+				for _, src := range extractTransferSourceEntries(args, tailWords) {
+					knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(src.raw) || strings.HasPrefix(src.raw, "~/")
+					expand := knownDir && src.word != nil && src.word.Lit() == src.raw
+					e.checkShellFileArg(ctx, cwd, cmdBase, src.raw, "shell-egress", shellReadUpload, expand, nil, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 				return true
 			}
 
-			if isAlwaysNetworkEgressCmd(cmdBase, args) {
-				before := len(*blocked)
-				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, strings.Join(args, " "), true, blocked)
-				if len(*blocked) > before {
-					diag.recordBlock(cmdBase, "", 0, false)
-				}
-				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-					e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
-				}
-				return true
+			for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
+				e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
 			}
 		}
 		return true

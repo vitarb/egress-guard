@@ -15,8 +15,8 @@ Security & UX guarantees:
   - Layered strictly on `egress-guard unlock --json`, `events --json`, `pause`/`resume`, and
     `investigate --probe/--print-diagnostic`; never reads `pii-private.toml`, transcripts,
     window titles, or raw secrets.
-  - Strict top-level height caps (max 5 locked sessions + capped overflow submenu; max 4
-    coalesced recent block rows with bounded label widths) so menus stay compact.
+  - At most six top-level rows. A single lock opens directly, while multiple locks
+    and coalesced recent blocks have bounded submenus.
   - Portable GTK submenus on every locked session and recent block (work across both X11
     `Gtk.StatusIcon` and Wayland/SNI) with plain-English explanation, one-click
     `Investigate with <Harness>`, `Jump to Window` / `Open Session in Terminal`, and
@@ -29,6 +29,7 @@ Security & UX guarantees:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import datetime as dt
 import json
 import os
@@ -48,8 +49,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 ALERT_WINDOW_SECONDS = 300
 COALESCE_WINDOW_SECONDS = 300
-MAX_TOP_LOCKED = 5
-MAX_OVERFLOW_LOCKED = 12
+MAX_LOCKED_ROWS = 17
 MAX_RECENT_GROUPS = 4
 MAX_MENU_LINE_CHARS = 74
 EVENTS_TAIL_LIMIT = 40
@@ -260,6 +260,10 @@ def friendly_rule_label(rule_id: str) -> str:
         return "Wallet/key"
     if r == "shell.guard-tamper":
         return "Guard tamper"
+    if r == "shell.glob_unresolved":
+        return "Unresolved shell glob"
+    if r == "policy.ambiguous":
+        return "Ambiguous match"
     if r in ("shell.env-dump", "shell.inline-env-read"):
         return "Env dump"
     if r.startswith("shell."):
@@ -332,6 +336,8 @@ def normalize_harness_key(raw: str) -> str:
 def friendly_reason_label(reason_code: str) -> str:
     rc = reason_code.strip().lower()
     mapping = {
+        "policy.ambiguous": "Ambiguous match",
+        "shell.glob_unresolved": "Unresolved shell glob",
         "hook.deadline_exceeded": "Inspect timeout",
         "pdf.extract_timeout": "PDF timeout",
         "pdf.suspected_encrypted": "Encrypted PDF",
@@ -365,6 +371,8 @@ def friendly_event_label(ev: dict[str, Any]) -> str:
     audit_only = bool(ev.get("audit_only"))
 
     if audit_only:
+        if reason_code == "policy.ambiguous":
+            return "Ambiguous match (prompt)"
         base = friendly_rule_label(rules[0]) if rules else "Prompt"
         return f"{base} (prompt)"
     if decision == "grounded" or (rules and rules[0] == "session.egress-grounded"):
@@ -375,7 +383,10 @@ def friendly_event_label(ev: dict[str, Any]) -> str:
         if tool in ("shell", "bash", "run_command"):
             return "Network shell grounded"
         return "Outbound tool grounded"
+    if reason_code == "policy.ambiguous":
+        return "Ambiguous match"
     if decision == "incomplete" or reason_code in (
+        "shell.glob_unresolved",
         "hook.deadline_exceeded",
         "pdf.extract_timeout",
         "pdf.suspected_encrypted",
@@ -1206,6 +1217,14 @@ def run_self_test(eg_bin: str) -> int:
         print(f"FAIL: coalesce_events did not preserve rule order: {grouped[1]['rules']}", file=sys.stderr)
         return 1
 
+    # Verify new sanitized reason codes map cleanly in tray labels.
+    if friendly_event_label({"decision": "deny", "rules": ["secret.generic-password"], "reason_code": "policy.ambiguous"}) != "Ambiguous match":
+        print("FAIL: policy.ambiguous tray label mismatch", file=sys.stderr)
+        return 1
+    if friendly_event_label({"decision": "deny", "rules": ["shell.glob_unresolved"], "reason_code": "shell.glob_unresolved"}) != "Unresolved shell glob":
+        print("FAIL: shell.glob_unresolved tray label mismatch", file=sys.stderr)
+        return 1
+
     # Verify resolve_investigate_label honors configured > source > default preference.
     mock_probe = {
         "configured_harness": "auto",
@@ -1314,20 +1333,9 @@ class EgressTrayApp:
         item.set_sensitive(False)
         menu.append(item)
 
-    def _session_base_label(self, rec: dict[str, Any], now: dt.datetime) -> str:
-        harness = str(rec.get("harness_display") or rec.get("harness") or "Agent")
-        ws = str(rec.get("workspace") or "").strip()
-        summary = str(rec.get("summary") or "Policy lock")
-        age = compact_age(str(rec.get("locked_at") or ""), now)
-        parts = [harness]
-        if ws and ws != "session":
-            parts.append(ws)
-        parts.append(summary)
-        if age:
-            parts.append(age)
-        return " · ".join(parts)
-
-    def _build_session_item(self, rec: dict[str, Any], label: str, term_bin: str | None) -> Any:
+    def _build_session_item(
+        self, rec: dict[str, Any], label: str, details: str, term_bin: str | None,
+    ) -> Any:
         Gtk = self.Gtk
         mode = str(rec.get("mode") or "grounded")
         harness_key = str(rec.get("harness") or "")
@@ -1342,7 +1350,10 @@ class EgressTrayApp:
         row = Gtk.MenuItem(label=label)
         sub = Gtk.Menu()
 
-        # 1. Primary navigation: focus live window, or open session in a terminal if closed.
+        self._add_insensitive(sub, truncate_label(details, 60))
+        sub.append(Gtk.SeparatorMenuItem())
+
+        # Focus the live window, or open the session in a terminal if closed.
         if win_meta is not None:
             ws_lbl = str(win_meta.get("workspace_label") or "Window")
             jump_item = Gtk.MenuItem(label=truncate_label(f"Jump to Window · {ws_lbl}", 60))
@@ -1367,7 +1378,6 @@ class EgressTrayApp:
 
         sub.append(Gtk.SeparatorMenuItem())
 
-        # 2. Direct one-click scoped unlock (already 1 level deep inside session submenu).
         if mode == "grounded":
             unlock_item = Gtk.MenuItem(label="Unlock Egress")
             unlock_item.connect("activate", lambda _w, s=sid, h=harness_key: self._do_unlock_scoped(s, h, "grounded"))
@@ -1379,7 +1389,7 @@ class EgressTrayApp:
 
         sub.append(Gtk.SeparatorMenuItem())
 
-        # 3. Compact sanitized details footer (never displays raw cwd or secrets).
+        # Compact sanitized details footer (never displays raw cwd or secrets).
         self._add_insensitive(sub, truncate_label(f"Session   {short_session_tag(sid)}", 64))
         if rule_ids:
             self._add_insensitive(sub, truncate_label(f"Rule      {', '.join(rule_ids[:2])}", 64))
@@ -1394,14 +1404,14 @@ class EgressTrayApp:
         lbl = str(ev.get("label") or "Policy block")
         cnt = f" ×{ev['count']}" if int(ev.get("count") or 1) > 1 else ""
         age = compact_age(str(ev.get("timestamp") or ""), now)
-        urg = "!" if ev.get("urgency") == "critical" else ""
+        urgency = "Critical · " if ev.get("urgency") == "critical" else ""
         parts = [harness]
         if ws and ws != "session":
             parts.append(ws)
         parts.append(f"{lbl}{cnt}")
         if age:
             parts.append(age)
-        row_text = truncate_label("  " + ("[! ] " if urg else "") + " · ".join(parts), MAX_MENU_LINE_CHARS)
+        row_text = truncate_label(urgency + " · ".join(parts))
         row = Gtk.MenuItem(label=row_text)
 
         model = build_event_submenu_model(ev, self.snapshot, term_bin)
@@ -1450,19 +1460,50 @@ class EgressTrayApp:
         row.set_submenu(sub)
         return row
 
-    def _render_session_rows(self, records: list[dict[str, Any]], now: dt.datetime, term_bin: str | None) -> list[Any]:
-        # Disambiguate identical row labels with a short session tag only when needed.
-        base_labels = [self._session_base_label(r, now) for r in records]
-        counts: dict[str, int] = {}
-        for lbl in base_labels:
-            counts[lbl] = counts.get(lbl, 0) + 1
+    def _submenu(self, menu: Any, label: str) -> Any:
+        row = self.Gtk.MenuItem(label=label)
+        sub = self.Gtk.Menu()
+        row.set_submenu(sub)
+        menu.append(row)
+        return sub
 
-        items: list[Any] = []
-        for rec, lbl in zip(records, base_labels):
-            if counts[lbl] > 1:
-                lbl = f"{lbl} · #{short_session_tag(str(rec.get('session_id') or ''))}"
-            items.append(self._build_session_item(rec, truncate_label(f"  {lbl}", MAX_MENU_LINE_CHARS), term_bin))
-        return items
+    def _append_sessions(self, menu: Any, now: dt.datetime, term_bin: str | None) -> None:
+        locks = self.snapshot["locked"]
+        single = len(locks) == 1
+        target = menu if single else self._submenu(menu, f"Locked Sessions ({len(locks)})")
+        rows = []
+        for rec in locks[:MAX_LOCKED_ROWS]:
+            mode = "Quarantined" if rec.get("mode") == "quarantined" else "Grounded"
+            harness = str(rec.get("harness_display") or rec.get("harness") or "Agent")
+            ws = str(rec.get("workspace") or "").strip()
+            if ws == "session":
+                ws = ""
+            summary = str(rec.get("summary") or "Policy lock")
+            age = compact_age(str(rec.get("locked_at") or ""), now)
+            if single:
+                label = truncate_label(f"{mode} · {harness}", 32)
+                details = [ws, summary, age]
+            else:
+                label = truncate_label(" · ".join(filter(None, [harness, ws, age])), 48)
+                details = [summary]
+            rows.append((mode, label, " · ".join(filter(None, details)), rec))
+
+        # The snapshot already places quarantines first. Compare visible labels
+        # so truncation cannot make two different sessions indistinguishable.
+        counts = Counter((mode, label) for mode, label, _, _ in rows)
+        previous = None
+        for mode, label, details, rec in rows:
+            if not single and mode != previous:
+                if previous:
+                    target.append(self.Gtk.SeparatorMenuItem())
+                self._add_insensitive(target, mode)
+                previous = mode
+            if counts[mode, label] > 1:
+                tag = short_session_tag(str(rec.get("session_id") or ""))
+                label = truncate_label(f"{label} · #{tag}")
+            target.append(self._build_session_item(rec, label, details, term_bin))
+        if len(locks) > len(rows):
+            self._add_insensitive(target, f"{len(locks) - len(rows)} more · see egress-guard unlock")
 
     def _build_menu(self) -> Any:
         Gtk = self.Gtk
@@ -1471,92 +1512,49 @@ class EgressTrayApp:
         now = dt.datetime.now(dt.timezone.utc)
         term_bin = resolve_terminal()
 
-        self._add_insensitive(menu, f"Egress Guard · {snap['summary']}")
+        status = snap["summary"]
+        if snap["ok"] and snap["paused"]:
+            if not snap["pause_expires_at"]:
+                status = "Paused"
+            status += " · Git active"
+        elif snap["ok"] and snap["state"] == "alert":
+            status = "Recent block"
+        self._add_insensitive(menu, f"Egress Guard · {status}")
         if snap["ok"]:
             if snap["paused"]:
-                resume_item = Gtk.MenuItem(label="Resume Protection")
-                resume_item.connect("activate", lambda _w: self._do_resume())
-                menu.append(resume_item)
-                self._add_insensitive(menu, "  Git hooks remain active")
+                resume = Gtk.MenuItem(label="Resume Protection")
+                resume.connect("activate", lambda _w: self._do_resume())
+                menu.append(resume)
             else:
-                pause_parent = Gtk.MenuItem(label="Pause / Disable Guard")
-                pause_sub = Gtk.Menu()
-                p15 = Gtk.MenuItem(label="Pause for 15 minutes")
-                p15.connect("activate", lambda _w: self._do_pause("15m"))
-                pause_sub.append(p15)
-                p60 = Gtk.MenuItem(label="Pause for 1 hour")
-                p60.connect("activate", lambda _w: self._do_pause("1h"))
-                pause_sub.append(p60)
-                pause_sub.append(Gtk.SeparatorMenuItem())
-                p_inf = Gtk.MenuItem(label="Disable until re-enabled")
-                p_inf.connect("activate", lambda _w: self._do_pause(""))
-                pause_sub.append(p_inf)
-                pause_parent.set_submenu(pause_sub)
-                menu.append(pause_parent)
-        menu.append(Gtk.SeparatorMenuItem())
+                pause = self._submenu(menu, "Pause Protection")
+                for label, duration in (("15 minutes", "15m"), ("1 hour", "1h"), ("Until resumed", "")):
+                    if not duration:
+                        pause.append(Gtk.SeparatorMenuItem())
+                    item = Gtk.MenuItem(label=label)
+                    item.connect("activate", lambda _w, d=duration: self._do_pause(d))
+                    pause.append(item)
 
-        if not snap["ok"]:
-            self._add_insensitive(menu, "Unable to query egress-guard CLI")
-        else:
-            quarantined = snap["quarantined"]
-            grounded = snap["grounded"]
-
-            # Enforce strict top-level cap (MAX_TOP_LOCKED) so menu never overflows the screen.
-            # Prioritize quarantined sessions first, then newest grounded sessions; fold rest cleanly.
-            top_q = quarantined[:MAX_TOP_LOCKED]
-            rem_slots = max(0, MAX_TOP_LOCKED - len(top_q))
-            top_g = grounded[:rem_slots]
-            overflow = quarantined[len(top_q) :] + grounded[len(top_g) :]
-
-            if top_q:
-                self._add_insensitive(menu, f"QUARANTINED · {len(quarantined)}")
-                for item in self._render_session_rows(top_q, now, term_bin):
-                    menu.append(item)
-            if top_g:
-                if top_q:
-                    menu.append(Gtk.SeparatorMenuItem())
-                self._add_insensitive(menu, f"EGRESS GROUNDED · {len(grounded)}")
-                for item in self._render_session_rows(top_g, now, term_bin):
-                    menu.append(item)
-            if overflow:
-                more_parent = Gtk.MenuItem(label=f"  More locked sessions ({len(overflow)})")
-                more_menu = Gtk.Menu()
-                for item in self._render_session_rows(overflow[:MAX_OVERFLOW_LOCKED], now, term_bin):
-                    more_menu.append(item)
-                if len(overflow) > MAX_OVERFLOW_LOCKED:
-                    self._add_insensitive(
-                        more_menu,
-                        f"… and {len(overflow) - MAX_OVERFLOW_LOCKED} more (use CLI `egress-guard unlock`)",
-                    )
-                more_parent.set_submenu(more_menu)
-                menu.append(more_parent)
-            if not top_q and not top_g:
-                self._add_insensitive(menu, "No locked sessions")
+        show_locks = snap["ok"] and bool(snap["locked"])
+        if show_locks or snap["events"]:
+            menu.append(Gtk.SeparatorMenuItem())
+        if show_locks:
+            self._append_sessions(menu, now, term_bin)
+        if snap["events"]:
+            recent = self._submenu(menu, "Recent Blocks")
+            for ev in snap["events"]:
+                recent.append(self._build_event_item(ev, now, term_bin))
+            recent.append(Gtk.SeparatorMenuItem())
+            clear = Gtk.MenuItem(label="Clear Recent Events")
+            clear.connect("activate", lambda _w: self._do_clear_events())
+            recent.append(clear)
 
         menu.append(Gtk.SeparatorMenuItem())
-
-        events = snap["events"]
-        if events:
-            self._add_insensitive(menu, "RECENT BLOCKS")
-            for ev in events:
-                menu.append(self._build_event_item(ev, now, term_bin))
-
-            clear_ev = Gtk.MenuItem(label="Clear Recent Events")
-            clear_ev.connect("activate", lambda _w: self._do_clear_events())
-            menu.append(clear_ev)
-        else:
-            self._add_insensitive(menu, "No recent blocks")
-
-        menu.append(Gtk.SeparatorMenuItem())
-
-        refresh_item = Gtk.MenuItem(label="Refresh")
-        refresh_item.connect("activate", lambda _w: self.refresh_now())
-        menu.append(refresh_item)
-
-        quit_item = Gtk.MenuItem(label="Quit")
-        quit_item.connect("activate", lambda _w: self.Gtk.main_quit())
+        refresh = Gtk.MenuItem(label="Refresh")
+        refresh.connect("activate", lambda _w: self.refresh_now())
+        menu.append(refresh)
+        quit_item = Gtk.MenuItem(label="Quit Applet")
+        quit_item.connect("activate", lambda _w: Gtk.main_quit())
         menu.append(quit_item)
-
         menu.show_all()
         return menu
 

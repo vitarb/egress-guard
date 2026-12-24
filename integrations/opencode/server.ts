@@ -43,6 +43,7 @@ interface GuardReq {
     | "taint_check";
   cwd?: string;
   tool_name?: string;
+  tool_status?: string;
   args?: Record<string, unknown>;
   text?: string;
 }
@@ -536,22 +537,20 @@ export default Plugin.define({
         const input = (event?.input && typeof event.input === "object" ? event.input : undefined) as
           | Record<string, unknown>
           | undefined;
-        let combined = "";
-        if (event?.status === "completed" && event?.result) {
-          combined = [extractText(event.result.output), extractText(event.result.content)]
-            .filter(Boolean)
-            .join("\n");
-        } else if (event?.status === "error" && event?.error) {
-          combined = extractText(event.error);
-        }
-        if (!combined.trim() && !input) return;
+        // A failed read can still return partial content. Inspect it along with the error.
+        const output = [extractText(event?.result?.output), extractText(event?.result?.content)]
+          .filter(Boolean)
+          .join("\n");
+        const combined = [output, extractText(event?.error)].filter(Boolean).join("\n");
+        if (!combined.trim()) return;
         const resp = await queryGuard({
           harness: "opencode",
           session_id: sid,
           kind: "taint_check",
           cwd: workdir,
           tool_name: String(event?.tool || ""),
-          args: input,
+          tool_status: typeof event?.status === "string" && event.status.trim() ? event.status : "unknown",
+          args: output.trim() ? input : undefined,
           text: combined,
         });
         if (resp.grounded) groundedSessions.add(sid);

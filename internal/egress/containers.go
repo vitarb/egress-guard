@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/xml"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -340,6 +342,9 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 	}
 
+	// Check names before decompression. A single large entry can exhaust the
+	// hook deadline or the shared byte budget before later evidence is seen.
+	var selected []*zip.File
 	for _, f := range zr.File {
 		if ctx.Err() != nil {
 			res.Incomplete = true
@@ -347,7 +352,7 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 				res.ReasonCode = ReasonHookDeadlineExceeded
 			}
 			res.Warnings = append(res.Warnings, fmt.Sprintf("archive scan canceled: %s", relPath))
-			break
+			return res, nil
 		}
 		if f.FileInfo().IsDir() {
 			continue
@@ -368,11 +373,29 @@ func (e *Engine) scanZIPContainer(ctx context.Context, data []byte, repoRoot, re
 		memberLoc := relPath + "::" + member
 
 		// Always check member filename policy (catches .env, id_ed25519, wallet.dat inside archives).
-		for _, pf := range e.ScanPathOnly(repoRoot, member, commit, opts.Profile) {
+		for _, pf := range e.scanPathName(repoRoot, member, commit, opts.Profile, false) {
 			pf.Location = memberLoc
 			res.Merge(ContentResult{Findings: []Finding{pf}})
 		}
+		selected = append(selected, f)
+	}
 
+	// ZIP allows random access. Inspect small entries first within the same
+	// member budget. Declared sizes affect order only, never the read limits.
+	slices.SortStableFunc(selected, func(a, b *zip.File) int {
+		return cmp.Compare(a.UncompressedSize64, b.UncompressedSize64)
+	})
+	for _, f := range selected {
+		if ctx.Err() != nil {
+			res.Incomplete = true
+			if res.ReasonCode == "" {
+				res.ReasonCode = ReasonHookDeadlineExceeded
+			}
+			res.Warnings = append(res.Warnings, fmt.Sprintf("archive scan canceled: %s", relPath))
+			break
+		}
+		member := sanitizeMemberPath(f.Name)
+		memberLoc := relPath + "::" + member
 		// Encrypted ZIP entry cannot be inspected without password.
 		if f.Flags&0x1 != 0 {
 			res.Incomplete = true
@@ -542,13 +565,13 @@ func (e *Engine) scanTARContainer(ctx context.Context, data []byte, repoRoot, re
 		}
 
 		memberLoc := relPath + "::" + member
-		for _, pf := range e.ScanPathOnly(repoRoot, member, commit, opts.Profile) {
+		for _, pf := range e.scanPathName(repoRoot, member, commit, opts.Profile, false) {
 			pf.Location = memberLoc
 			res.Merge(ContentResult{Findings: []Finding{pf}})
 		}
 		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
 			linkTarget := sanitizeMemberPath(hdr.Linkname)
-			for _, pf := range e.ScanPathOnly(repoRoot, linkTarget, commit, opts.Profile) {
+			for _, pf := range e.scanPathName(repoRoot, linkTarget, commit, opts.Profile, false) {
 				pf.Location = memberLoc
 				res.Merge(ContentResult{Findings: []Finding{pf}})
 			}

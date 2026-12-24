@@ -15,19 +15,19 @@ import (
 
 // ScanOptions controls a single scan invocation.
 type ScanOptions struct {
-	Profile       Profile
-	RepoRoot      string
-	Deep               bool // Run optional CPU-only GLiNER2 advisory prose reviewer
-	StrictPaths        bool // Also block AllowedInfraPaths (for social publishing)
-	StrictUngroupedPAN bool // Match bare 15/16-digit Luhn-valid PANs without card keywords (outbound queries/URLs)
-	TreatAsText        bool // True for stdin, hooks, commit/tag messages (never skip on \x00)
-	ScanMedia     bool // Enable optional CPU OCR + barcode scanning for images & scanned PDFs
-	NoMedia       bool // Explicitly disable media OCR even on direct image targets
-	RequireMedia  bool // Mark Incomplete if ScanMedia is requested but media helper is unavailable
-	MediaImageCap  int      // Optional cap on images inspected per scan invocation
-	OCRPDFPages    int      // Optional explicit cap of PDF pages to rasterize via OCR
-	ArchiveMembers []string // Optional exact archive member paths to inspect (ZIP/TAR targeted extraction)
-	MediaDedup     *mediaDedupCache
+	Profile            Profile
+	RepoRoot           string
+	Deep               bool     // Run optional CPU-only GLiNER2 advisory prose reviewer
+	StrictPaths        bool     // Also block AllowedInfraPaths (for social publishing)
+	StrictUngroupedPAN bool     // Match bare 15/16-digit Luhn-valid PANs without card keywords (outbound queries/URLs)
+	TreatAsText        bool     // True for stdin, hooks, commit/tag messages (never skip on \x00)
+	ScanMedia          bool     // Enable optional CPU OCR + barcode scanning for images & scanned PDFs
+	NoMedia            bool     // Explicitly disable media OCR even on direct image targets
+	RequireMedia       bool     // Mark Incomplete if ScanMedia is requested but media helper is unavailable
+	MediaImageCap      int      // Optional cap on images inspected per scan invocation
+	OCRPDFPages        int      // Optional explicit cap of PDF pages to rasterize via OCR
+	ArchiveMembers     []string // Optional exact archive member paths to inspect (ZIP/TAR targeted extraction)
+	MediaDedup         *mediaDedupCache
 }
 
 // BatchItem represents one named text item in `--stdin-json` batch scans.
@@ -38,25 +38,42 @@ type BatchItem struct {
 
 // Engine holds loaded configuration and executes deterministic + optional advisory scans.
 type Engine struct {
-	Cfg *Config
+	Cfg        *Config
+	guardRoots []string
 }
 
 // NewEngine creates an Engine from Config.
 func NewEngine(cfg *Config) *Engine {
-	return &Engine{Cfg: cfg}
+	return &Engine{Cfg: cfg, guardRoots: guardCacheRoots(cfg.CacheDir)}
+}
+
+// Agent hooks inspect live filesystem paths. Git and CLI scans can refer to
+// historical trees, so retain their strict lexical policy without resolving
+// unrelated paths against the current checkout.
+func (e *Engine) protectedStatePath(root, path string, live bool) bool {
+	if live {
+		return e.isGuardStatePath(root, path)
+	}
+	clean := filepath.Clean(expandUserPath(path))
+	if pause := e.pauseStatePath(); pause != "" && clean == filepath.Clean(pause) {
+		return true
+	}
+	norm := "/" + strings.ToLower(filepath.ToSlash(clean))
+	return strings.Contains(norm, "/egress-guard/") && strings.HasSuffix(norm, "/paused.json")
 }
 
 // ScanPathOnly checks sensitive filename policy for a path.
 func (e *Engine) ScanPathOnly(repoRoot, relPath, commit string, profile Profile) []Finding {
+	return e.scanPathName(repoRoot, relPath, commit, profile, profile == ProfileCloudSession)
+}
+
+// Archive member names are virtual even when the outer file is a live hook input.
+func (e *Engine) scanPathName(repoRoot, relPath, commit string, profile Profile, live bool) []Finding {
 	matched, ruleID, desc := IsSensitiveFilePath(relPath, e.Cfg.Policy.ExtraSensitiveFileGlobs)
-	if !matched {
-		if pausePath := e.pauseStatePath(); pausePath != "" && relPath != "" {
-			if filepath.Clean(expandUserPath(relPath)) == filepath.Clean(pausePath) {
-				matched = true
-				ruleID = "file.guard-state"
-				desc = "Protected egress-guard pause state file"
-			}
-		}
+	if !matched && relPath != "" && e.protectedStatePath(repoRoot, relPath, live) {
+		matched = true
+		ruleID = "file.guard-state"
+		desc = "Protected egress-guard state path"
 	}
 	if !matched {
 		return nil
@@ -171,7 +188,6 @@ func (e *Engine) filterAndDedupe(repoRoot, relPath string, in []Finding) ([]Find
 	if len(in) == 0 {
 		return nil, false
 	}
-	seen := make(map[string]struct{}, len(in))
 	out := make([]Finding, 0, len(in))
 	suppressed := false
 	for _, f := range in {
@@ -179,14 +195,31 @@ func (e *Engine) filterAndDedupe(repoRoot, relPath string, in []Finding) ([]Find
 			suppressed = true
 			continue
 		}
-		key := fmt.Sprintf("%s|%s|%d|%s|%s", f.RuleID, f.Location, f.Line, f.Commit, f.Fingerprint)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
 		out = append(out, f)
 	}
-	return out, suppressed
+	return dedupeFindings(out), suppressed
+}
+
+// Raw and decoded forms may yield the same fingerprint. Always retain
+// stronger evidence even if the ambiguous match came first.
+func dedupeFindings(in []Finding) []Finding {
+	if len(in) < 2 {
+		return in
+	}
+	seen := make(map[string]int, len(in))
+	out := in[:0]
+	for _, f := range in {
+		key := fmt.Sprintf("%s|%s|%d|%s|%s", f.RuleID, f.Location, f.Line, f.Commit, f.Fingerprint)
+		if idx, dup := seen[key]; dup {
+			if out[idx].ambiguous && !f.ambiguous {
+				out[idx].ambiguous = false
+			}
+			continue
+		}
+		seen[key] = len(out)
+		out = append(out, f)
+	}
+	return out
 }
 
 // ScanTextWithAdvisory scans text deterministically and, if opts.Deep && profile == public-strict,

@@ -140,18 +140,18 @@ func TestShellGlobUsesActualMatches(t *testing.T) {
 	if err := os.Symlink(home, filepath.Join(cwd, "outside")); err != nil {
 		t.Fatal(err)
 	}
-	check("rg launch outside/linked/*app*", "deny")
+	check("rg launch outside/linked/*app*", "incomplete")
 	list := "pwd; ls " + dir + "/*app* ~/projects/tests/*app*"
 	check(list, "allow")
 	check("find tests -maxdepth 1 -iname '*app*' -print", "allow")
-	check("find tests -iname '*app*' -exec cat {} +", "deny")
-	check("find tests -name '*app*' -print0 | xargs -0 cat", "deny")
-	check("cd elsewhere && cat tests/*app*", "deny")
-	check("pushd elsewhere; cat tests/*app*", "deny")
+	check("find tests -iname '*app*' -exec cat {} +", "incomplete")
+	check("find tests -name '*app*' -print0 | xargs -0 cat", "incomplete")
+	check("cd elsewhere && cat tests/*app*", "incomplete")
+	check("pushd elsewhere; cat tests/*app*", "incomplete")
 	// A function body can run later, and a loop can revisit an earlier glob.
 	check("f() { rg launch tests/*app*; }; f", "allow")
-	check("f() { rg launch tests/*app*; }; builtin cd elsewhere; f", "deny")
-	check("for i in 1 2; do rg launch tests/*app*; cd elsewhere; done", "deny")
+	check("f() { rg launch tests/*app*; }; builtin cd elsewhere; f", "incomplete")
+	check("for i in 1 2; do rg launch tests/*app*; cd elsewhere; done", "incomplete")
 	check("cd elsewhere; rg launch "+dir+"/*app*", "allow")
 	check("cat tests/.en?", "deny")
 	appDir := filepath.Join(dir, "app")
@@ -182,7 +182,58 @@ func TestShellGlobUsesActualMatches(t *testing.T) {
 	if err := os.Symlink("eval_app.py", filepath.Join(dir, "app-link")); err != nil {
 		t.Fatal(err)
 	}
+	check(search, "incomplete")
+}
+
+func TestSearchFiltersAndNestedGlobs(t *testing.T) {
+	eng := NewEngine(testConfig(t))
+	cwd := t.TempDir()
+	check := func(cmd, want string) {
+		t.Helper()
+		got, reason, _ := eng.inspectToolInvocation(cwd, "Bash", map[string]any{"command": cmd})
+		if got != want {
+			t.Errorf("%q: got %s (%s), want %s", cmd, got, reason, want)
+		}
+	}
+	for _, cmd := range []string{
+		"rg -l web_focus .opencomputer/*-1798060* -g '*.json*' | tail -12",
+		"rg --glob '*.json' term public",
+		"rg term --iglob=\"*.JSON\" public",
+		"rg -g'*.json' term public",
+	} {
+		check(cmd, "allow")
+	}
+	check("rg -g '*.json' term credentials.json", "deny")
+	check("rg term -g .env", "deny")
+	check("rg term -g '*.key'", "deny")
+	check("rg term -g '*.pem*'", "deny")
+	check("rg term -g 'id_rsa*'", "deny")
+	check("rg term --glob 'credentials.jso?'", "deny")
+	const search = "grep -inE 'licen|rights|reprodu' public/*/*.json | head -15"
+	dir := filepath.Join(cwd, "public", "docs")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(search, "allow")
+	for _, name := range []string{"source.json", "unrelated.key"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check(search, "allow")
+	check("cd elsewhere; "+search, "incomplete")
+	check("grep term public/**/*.json", "incomplete")
+	if err := os.WriteFile(filepath.Join(dir, "credentials.json"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
 	check(search, "deny")
+	check("rg term -g public/*/*.json", "deny")
+	check("grep term public/d?cs/*.json", "deny")
+	check("grep term public/[ab]*/*.json", "allow")
+	if err := os.Symlink(dir, filepath.Join(cwd, "public", "alias")); err != nil {
+		t.Fatal(err)
+	}
+	check("grep term public/a*/*.json", "incomplete")
 }
 
 func TestAdversarialShellASTAndZeroFP(t *testing.T) {

@@ -33,6 +33,8 @@ var (
 
 	allowedReasonCodes = map[string]bool{
 		ReasonPolicyBlock:           true,
+		ReasonPolicyAmbiguous:       true,
+		ReasonShellGlobUnresolved:   true,
 		ReasonSessionGrounded:       true,
 		ReasonSessionQuarantined:    true,
 		ReasonHookDeadlineExceeded:  true,
@@ -241,6 +243,10 @@ func ExplainEvent(ev NotifyEvent) string {
 	rc := sanitizeReasonCode(ev.ReasonCode)
 	var base string
 	switch rc {
+	case ReasonPolicyAmbiguous:
+		base = "Withheld ambiguous secret-like match at egress boundary"
+	case ReasonShellGlobUnresolved:
+		base = "Shell wildcard could not be resolved safely for inspection"
 	case ReasonHookDeadlineExceeded:
 		base = "Hook inspection timed out before completing"
 	case ReasonContainerSizeCap:
@@ -320,6 +326,10 @@ func ExplainEvent(ev NotifyEvent) string {
 			base = "Blocked cryptocurrency wallet or key material"
 		case strings.HasPrefix(primaryRule, "secret."):
 			base = "Blocked detected credential or secret"
+		case primaryRule == ReasonPolicyAmbiguous:
+			base = "Withheld ambiguous secret-like match at egress boundary"
+		case primaryRule == ReasonShellGlobUnresolved:
+			base = "Shell wildcard could not be resolved safely for inspection"
 		case primaryRule == "media.incomplete":
 			base = "Document or media inspection was incomplete"
 		default:

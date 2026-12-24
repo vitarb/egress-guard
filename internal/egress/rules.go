@@ -168,7 +168,7 @@ func IsSensitiveFilePath(path string, extraGlobs []string) (bool, string, string
 	if strings.Contains(normPath, "/.config/egress-guard/") && base == "pii-private.toml" {
 		return true, "file.pii-private", "Protected private PII canary configuration"
 	}
-	if strings.Contains(normPath, "/egress-guard/") && base == "paused.json" {
+	if strings.HasSuffix(normPath, "/.cache/egress-guard/paused.json") {
 		return true, "file.guard-state", "Protected egress-guard pause state file"
 	}
 	if strings.Contains(normPath, "/.pi/agent/") && base == "auth.json" {

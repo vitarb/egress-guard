@@ -6,9 +6,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // GroundedSessionRecord marks a coding-agent session whose outbound network egress tools
@@ -214,6 +217,10 @@ func ruleCategoryLabel(ruleID string) string {
 		return "guard tamper"
 	case r == "shell.env-dump" || r == "shell.inline-env-read":
 		return "env dump"
+	case r == ReasonShellGlobUnresolved:
+		return "unresolved shell glob"
+	case r == ReasonPolicyAmbiguous:
+		return "ambiguous match"
 	case strings.HasPrefix(r, "shell."):
 		return "restricted shell"
 	case r == "media.incomplete":
@@ -622,20 +629,129 @@ func (e *Engine) UnlockSessionScoped(sessionID, harness, mode string, all bool) 
 	return quarantined, grounded, nil
 }
 
-func isGuardStatePath(arg string) bool {
-	low := strings.ToLower(filepath.ToSlash(arg))
-	return strings.Contains(low, "/egress-grounded") || strings.HasSuffix(low, "egress-grounded") ||
-		strings.Contains(low, "/agy-tainted") || strings.HasSuffix(low, "agy-tainted") ||
-		strings.Contains(low, "/claude-tainted") || strings.HasSuffix(low, "claude-tainted") ||
-		(strings.Contains(low, "egress-guard") && strings.Contains(low, "paused.json"))
+// Resolve the existing prefix too. Commands that create a new marker can name
+// a symlinked directory even though the marker itself does not yet exist.
+func canonicalStatePath(path string) string {
+	for prefix := path; ; prefix = filepath.Dir(prefix) {
+		_, err := os.Lstat(prefix)
+		if err == nil {
+			if real, err := filepath.EvalSymlinks(prefix); err == nil {
+				return filepath.Join(real, path[len(prefix):])
+			}
+			return path
+		}
+		if !os.IsNotExist(err) || filepath.Dir(prefix) == prefix {
+			return path
+		}
+	}
 }
 
-func isGuardTamperSubcmd(cmdBase string, args []string) bool {
+// Keep the configured cache and the standard user cache protected, even if
+// the guard is running with an override. Resolve aliases once per engine.
+func guardCacheRoots(cache string) []string {
+	caches := []string{cache}
+	if home, err := os.UserHomeDir(); err == nil {
+		caches = append(caches, filepath.Join(home, ".cache", "egress-guard"))
+	}
+	if xdg := os.Getenv("XDG_CACHE_HOME"); xdg != "" {
+		caches = append(caches, filepath.Join(xdg, "egress-guard"))
+	}
+	var roots []string
+	for _, dir := range caches {
+		if dir == "" {
+			continue
+		}
+		root, err := filepath.Abs(expandUserPath(dir))
+		if err != nil || slices.Contains(roots, root) {
+			continue
+		}
+		roots = append(roots, root)
+		if real := canonicalStatePath(root); real != root {
+			roots = append(roots, real)
+		}
+	}
+	return roots
+}
+
+// Standard cache paths may belong to another account. Require the entire
+// cache layout so a project directory named egress-grounded is harmless.
+func guardStateRelativePath(rel string) bool {
+	if rel == "paused.json" {
+		return true
+	}
+	name, _, _ := strings.Cut(rel, "/")
+	switch name {
+	case "egress-grounded", "agy-tainted", "claude-tainted":
+		return true
+	}
+	return false
+}
+
+func (e *Engine) isGuardStatePath(cwd, arg string) bool {
+	if strings.TrimSpace(arg) == "" {
+		return false
+	}
+	matches := func(path string) bool {
+		path = filepath.ToSlash(path)
+		if _, rel, ok := strings.Cut(strings.ToLower(path), "/.cache/egress-guard/"); ok && guardStateRelativePath(rel) {
+			return true
+		}
+		for _, root := range e.guardRoots {
+			if rel, ok := strings.CutPrefix(path, filepath.ToSlash(root)+"/"); ok && guardStateRelativePath(rel) {
+				return true
+			}
+		}
+		return false
+	}
+	path := expandUserPath(resolveHookPath(cwd, arg))
+	if matches(path) || (strings.Contains(arg, "/../") && matches(arg)) {
+		return true
+	}
+	real := canonicalStatePath(path)
+	return real != path && matches(real)
+}
+
+func isGuardTamperSubcmd(cmdBase string, args []string, words []*syntax.Word) bool {
 	if cmdBase != "egress-guard" || len(args) == 0 {
 		return false
 	}
+	if len(words) <= len(args) {
+		return true
+	}
+	tail := words[len(words)-len(args):]
 	switch args[0] {
-	case "unlock", "allow", "unquarantine", "unground", "pause", "resume", "disable", "enable":
+	case "unlock":
+		// Bare unlock lists locks. Require literal listing arguments because
+		// evalShellWord can omit substitutions that supply a session ID.
+		if tail[0].Lit() != "unlock" {
+			return true
+		}
+		for _, word := range tail[1:] {
+			switch word.Lit() {
+			case "-list", "--list", "-json", "--json":
+			default:
+				return true
+			}
+		}
+		return false
+	case "pause":
+		// Only a literal read-only status query is allowed; any state change
+		// (--for/--reason, bare pause, --json alone) stays blocked.
+		if tail[0].Lit() != "pause" {
+			return true
+		}
+		sawStatus := false
+		for _, word := range tail[1:] {
+			switch word.Lit() {
+			case "-status", "--status":
+				sawStatus = true
+			case "-json", "--json":
+			default:
+				return true
+			}
+		}
+		return !sawStatus
+	case "allow", "unquarantine", "unground", "resume", "disable", "enable":
 		return true
 	}
 	return false
@@ -729,38 +845,18 @@ func (e *Engine) isHookBypassed() bool {
 // tripwire grounding, and sanitized desktop notifications across CLI harnesses.
 // Returns (decision: "allow"|"deny"|"incomplete"|"force_ask", reason, findings).
 func (e *Engine) inspectAndEnforceHarnessTool(harnessLabel, event, sessionID, cwd, toolName string, args map[string]any, forceOutbound bool) (string, string, []Finding) {
-	outbound := forceOutbound || isToolInvocationOutboundNetwork(toolName, args)
-	if outbound {
-		if rec, ok := e.IsSessionEgressGrounded(harnessLabel, sessionID); ok {
-			e.backfillGroundedNav(harnessLabel, sessionID, cwd)
-			e.RecordAndNotifyDetailed(harnessLabel, event, "grounded", cwd, toolName, nil, ReasonSessionGrounded, EventMeta{
-				SessionID:  sessionID,
-				ReasonCode: ReasonSessionGrounded,
-			})
-			return "deny", formatGroundedBlockReason(rec), nil
-		}
-	}
-	decision, reason, findings, meta := e.inspectToolInvocationDetailed(cwd, toolName, args, outbound)
-	meta.SessionID = sessionID
-	// Agy asks the operator when media inspection is incomplete. Other
-	// harnesses deny it. A confirmation is never a block or a retry.
-	if decision == "incomplete" && harnessLabel == "Antigravity" {
-		decision = "force_ask"
-	}
-	if decision == "allow" || decision == "force_ask" {
-		return decision, reason, findings
-	}
-	fb := ReasonPolicyBlock
-	notifyDecision := decision
-	if decision == "incomplete" {
-		fb = "media.incomplete"
-		notifyDecision = "deny"
-	}
-	if outbound && decision == "deny" && e.Cfg.GroundOnTripwireEnabled() {
-		e.GroundSessionEgressDetailed(harnessLabel, sessionID, "tripwire", toolName, summarizeRuleList(findings), cwd)
-	}
-	e.RecordAndNotifyDetailed(harnessLabel, event, notifyDecision, cwd, toolName, findings, fb, meta)
-	return decision, reason, findings
+	out := e.enforceToolOperation(toolEnforceOpts{
+		harness:       harnessLabel,
+		event:         event,
+		sessionID:     sessionID,
+		cwd:           cwd,
+		toolName:      toolName,
+		args:          args,
+		forceOutbound: forceOutbound,
+		askOnIncomp:   harnessLabel == "Antigravity",
+		denyDecision:  "deny",
+	})
+	return out.decision, out.reason, out.findings
 }
 
 func formatGroundedBlockReason(rec *GroundedSessionRecord) string {
@@ -790,14 +886,8 @@ func isToolInvocationOutboundNetwork(toolName string, args map[string]any) bool 
 		}
 		return true
 	}
-	lt := strings.ToLower(strings.TrimSpace(toolName))
-	switch lt {
-	case "bash", "shell", "sh", "terminal", "run_command", "run_shell_command":
-		for _, k := range []string{"command", "CommandLine", "command_line", "cmd", "script"} {
-			if cmd, ok := args[k].(string); ok && strings.TrimSpace(cmd) != "" {
-				return shellCommandHasOutboundNetwork(cmd)
-			}
-		}
+	if cmd, ok := extractShellCommandFromArgs(toolName, args); ok {
+		return shellCommandHasOutboundNetwork(cmd)
 	}
 	return false
 }

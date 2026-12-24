@@ -584,3 +584,46 @@ func TestArchiveListingTargetedMembersAndHookDedup(t *testing.T) {
 	}
 	check("tar -cf "+filepath.Join(td, "out.tar")+" "+secretOnlyZip, "deny")
 }
+
+func TestZIPScanRetainsEvidenceWhenLargeMemberComesFirst(t *testing.T) {
+	// Model a nested ZIP with only a small part of its shared expansion budget left.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, entry := range []struct{ name, data string }{
+		{"large.txt", strings.Repeat("x", 1024)},
+		{"small.txt", "token=ghp_" + "9X7kM2pQ4wL8nV1rT6yB3cF5hJ0dS9aZ2uE4"},
+		{"sub/.env", "MODE=local"},
+	} {
+		w, err := zw.Create(entry.name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(entry.data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	eng := NewEngine(testConfig(t))
+	budget := &containerBudget{bytesUsed: maxContainerExpandedSize - 128}
+	opts := ScanOptions{Profile: ProfileCloudSession}
+	res, err := eng.scanZIPContainer(context.Background(), buf.Bytes(), t.TempDir(), "bundle.zip", "", opts, budget, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Incomplete || res.ReasonCode != ReasonArchiveExpansionCap || budget.bytesUsed != maxContainerExpandedSize {
+		t.Fatalf("expected partial scan at the expansion cap, got %s with %d bytes", res.ReasonCode, budget.bytesUsed)
+	}
+	found := map[string]bool{}
+	for _, f := range res.Findings {
+		if f.Action == ActionBlock && !f.Advisory {
+			found[f.Location] = true
+		}
+	}
+	for _, member := range []string{"small.txt", "sub/.env"} {
+		if !found["bundle.zip::"+member] {
+			t.Errorf("missed evidence in %s", member)
+		}
+	}
+}
