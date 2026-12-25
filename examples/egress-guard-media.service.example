@@ -8,10 +8,16 @@ Environment=CUDA_VISIBLE_DEVICES=
 Environment=HF_HUB_OFFLINE=1
 Environment=TRANSFORMERS_OFFLINE=1
 Environment=MODELSCOPE_OFFLINE=1
-ExecStart=%h/.local/share/egress-guard/media-venv/bin/python %h/.local/share/egress-guard/media/egress_media.py --model-dir %h/.cache/egress-guard/models/ppocrv6-tiny --threads 4 --serve-uds %t/egress-guard/media.sock
+Environment=OMP_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=OPENCV_FOR_THREADS_NUM=2
+ExecStart=%h/.local/share/egress-guard/media-venv/bin/python %h/.local/share/egress-guard/media/egress_media.py --model-dir %h/.cache/egress-guard/models/ppocrv6-tiny --threads 4 --workers 2 --serve-uds %t/egress-guard/media.sock
 Restart=on-failure
 RestartSec=2
-MemoryMax=512M
+MemoryHigh=1G
+MemoryMax=1536M
+MemorySwapMax=256M
 CPUQuota=400%
 PrivateTmp=true
 NoNewPrivileges=true

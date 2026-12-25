@@ -39,9 +39,10 @@ type MediaHealthInfo struct {
 }
 
 type mediaExtractRequest struct {
-	Protocol int    `json:"protocol"`
-	Kind     string `json:"kind"`
-	ImageB64 string `json:"image_b64,omitempty"`
+	Protocol   int    `json:"protocol"`
+	Kind       string `json:"kind"`
+	ImageB64   string `json:"image_b64,omitempty"`
+	DeadlineMS int64  `json:"deadline_ms,omitempty"`
 }
 
 type mediaBarcode struct {
@@ -163,6 +164,13 @@ func callMediaUDS(ctx context.Context, socketPath string, req mediaExtractReques
 
 	if dl, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(dl)
+		if req.Kind == "extract" && req.DeadlineMS == 0 {
+			remMS := time.Until(dl).Milliseconds()
+			if remMS <= 0 {
+				return resp, context.DeadlineExceeded
+			}
+			req.DeadlineMS = remMS
+		}
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	}
@@ -215,6 +223,12 @@ func callMediaOneShot(ctx context.Context, pyPath, scriptPath, modelDir string, 
 		"HF_HUB_OFFLINE=1",
 		"TRANSFORMERS_OFFLINE=1",
 		"MODELSCOPE_OFFLINE=1",
+		"OMP_NUM_THREADS=2",
+		"OPENBLAS_NUM_THREADS=2",
+		"MKL_NUM_THREADS=2",
+		"BLIS_NUM_THREADS=2",
+		"NUMEXPR_NUM_THREADS=2",
+		"OPENCV_FOR_THREADS_NUM=2",
 	}
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout bytes.Buffer

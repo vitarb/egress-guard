@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func buildPNGChunk(ctype string, payload []byte) []byte {
@@ -478,5 +479,35 @@ func TestOCRImageBudgetOnlyChargesUncachedExtraction(t *testing.T) {
 	if err != nil || !resCap.Incomplete || resCap.ReasonCode != ReasonMediaImageBudget {
 		t.Fatalf("7 distinct uncached images must return Incomplete + %s, got incomplete=%v reason=%q err=%v",
 			ReasonMediaImageBudget, resCap.Incomplete, resCap.ReasonCode, err)
+	}
+}
+
+func TestCallMediaUDSPropagatesDeadlineMS(t *testing.T) {
+	var seenExtractDeadline int64
+	var seenHealthDeadline int64
+	sockPath := startMockMediaUDS(t, func(req mediaExtractRequest) mediaExtractResponse {
+		if req.Kind == "health" {
+			seenHealthDeadline = req.DeadlineMS
+			return mediaExtractResponse{OK: true, HelperVersion: "0.3.1", ExtractorID: "mock-dl"}
+		}
+		seenExtractDeadline = req.DeadlineMS
+		return mediaExtractResponse{ExtractorID: "mock-dl", Lines: []string{"ok"}}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if _, err := callMediaUDS(ctx, sockPath, mediaExtractRequest{Protocol: mediaProtocolVersion, Kind: "health"}); err != nil {
+		t.Fatalf("health call failed: %v", err)
+	}
+	if seenHealthDeadline != 0 {
+		t.Fatalf("health request should not set deadline_ms, got %d", seenHealthDeadline)
+	}
+
+	if _, err := callMediaUDS(ctx, sockPath, mediaExtractRequest{Protocol: mediaProtocolVersion, Kind: "extract", ImageB64: "AAAA"}); err != nil {
+		t.Fatalf("extract call failed: %v", err)
+	}
+	if seenExtractDeadline <= 0 || seenExtractDeadline > 2000 {
+		t.Fatalf("expected extract deadline_ms in (0, 2000], got %d", seenExtractDeadline)
 	}
 }

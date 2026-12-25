@@ -518,6 +518,10 @@ func (e *Engine) runGLiNERBatch(ctx context.Context, items []struct {
 		"TRANSFORMERS_OFFLINE=1",
 		"TOKENIZERS_PARALLELISM=false",
 		"OMP_NUM_THREADS=4",
+		"OPENBLAS_NUM_THREADS=4",
+		"MKL_NUM_THREADS=4",
+		"BLIS_NUM_THREADS=4",
+		"NUMEXPR_NUM_THREADS=4",
 	)
 	cmd.Stdin = bytes.NewReader(payload)
 	var stdout, stderr bytes.Buffer

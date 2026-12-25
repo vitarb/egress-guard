@@ -18,6 +18,7 @@ import io
 import json
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
@@ -30,14 +31,26 @@ import warnings
 from pathlib import Path
 from typing import Any
 
-# Hard CPU & offline isolation BEFORE importing heavy libraries.
+# Hard CPU, offline, and thread-pool isolation BEFORE importing heavy libraries
+# (prevents OpenBLAS/OpenMP/OpenCV from spawning nproc threads on high-core hosts).
 os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ["HF_HUB_OFFLINE"] = "1"
 os.environ["TRANSFORMERS_OFFLINE"] = "1"
 os.environ["MODELSCOPE_OFFLINE"] = "1"
+_NATIVE_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "OPENCV_FOR_THREADS_NUM",
+)
+for _env_k in _NATIVE_THREAD_ENV_VARS:
+    os.environ.setdefault(_env_k, "2")
 
 PROTOCOL_VERSION = 1
-HELPER_VERSION = "0.3.0"
+HELPER_VERSION = "0.3.1"
 MAX_REQUEST_BYTES = 24 * 1024 * 1024   # accommodates 16 MiB raw image base64-encoded
 MAX_RAW_IMAGE_BYTES = 16 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -47,7 +60,21 @@ RESIZE_MAX_SIDE = 2048
 MAX_FRAMES = 4
 MAX_BARCODES = 32
 MAX_OCR_LINES = 2000
-MAX_QUEUE_DEPTH = 4
+MAX_QUEUE_DEPTH = 12
+MAX_WORKERS = 4
+
+
+def configure_runtime_threads(threads: int) -> int:
+    """Bound native BLAS/OpenMP/OpenCV thread pools before heavy imports."""
+    cap = max(1, min(2, int(threads)))
+    for k in _NATIVE_THREAD_ENV_VARS:
+        cur = os.environ.get(k, "").strip()
+        try:
+            if not cur or int(cur) <= 0 or int(cur) > cap:
+                os.environ[k] = str(cap)
+        except ValueError:
+            os.environ[k] = str(cap)
+    return cap
 
 ARTIFACTS: dict[str, dict[str, str]] = {
     "PP-OCRv6_det_tiny.onnx": {
@@ -172,16 +199,24 @@ class MediaExtractor:
         if not ok:
             raise RuntimeError(err)
 
+        self.threads = max(1, min(16, int(threads)))
+        native_cap = configure_runtime_threads(self.threads)
+
         import numpy as np  # noqa: F401
         from PIL import Image
         import zxingcpp  # noqa: F401
         from rapidocr import RapidOCR, OCRVersion, ModelType
 
+        try:
+            import cv2
+            cv2.setNumThreads(native_cap)
+        except Exception:
+            pass
+
         Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
         warnings.simplefilter("error", Image.DecompressionBombWarning)
 
         self.model_dir = model_dir
-        self.threads = max(1, min(16, int(threads)))
         self.extractor_id = compute_extractor_id(model_dir, self.threads)
 
         det_path = str(model_dir / "PP-OCRv6_det_tiny.onnx")
@@ -357,7 +392,26 @@ def handle_request_obj(extractor: MediaExtractor, req: dict[str, Any]) -> dict[s
     return {"protocol": PROTOCOL_VERSION, "error": f"unknown request kind: {kind}"}
 
 
-def serve_uds(socket_path: Path, extractor: MediaExtractor) -> int:
+def _client_disconnected(conn: socket.socket) -> bool:
+    """Return True when the UDS peer has already closed its end of the connection."""
+    try:
+        readable, _, _ = select.select([conn], [], [], 0.0)
+        if not readable:
+            return False
+        peek = conn.recv(1, socket.MSG_PEEK)
+        return peek == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
+def serve_uds(socket_path: Path, model_dir: Path, threads: int = 4, workers: int = 2) -> int:
+    worker_count = max(1, min(MAX_WORKERS, int(workers)))
+    per_worker_threads = max(1, min(16, int(threads) // worker_count))
+    extractors = [MediaExtractor(model_dir, threads=per_worker_threads) for _ in range(worker_count)]
+    primary_extractor = extractors[0]
+
     socket_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         os.chmod(socket_path.parent, 0o700)
@@ -373,10 +427,10 @@ def serve_uds(socket_path: Path, extractor: MediaExtractor) -> int:
         os.chmod(socket_path, 0o600)
     finally:
         os.umask(old_umask)
-    srv.listen(16)
+    srv.listen(32)
 
     stop_event = threading.Event()
-    work_q: queue.Queue[tuple[socket.socket, dict[str, Any]]] = queue.Queue(maxsize=MAX_QUEUE_DEPTH)
+    work_q: queue.Queue[tuple[socket.socket, dict[str, Any], float | None]] = queue.Queue(maxsize=MAX_QUEUE_DEPTH)
 
     def _sig(_signum: int, _frame: Any) -> None:
         stop_event.set()
@@ -388,14 +442,18 @@ def serve_uds(socket_path: Path, extractor: MediaExtractor) -> int:
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
 
-    def worker() -> None:
+    def worker(extractor: MediaExtractor) -> None:
         while not stop_event.is_set():
             try:
-                conn, req = work_q.get(timeout=0.5)
+                conn, req, expires_at = work_q.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
+                if (expires_at is not None and time.monotonic() >= expires_at) or _client_disconnected(conn):
+                    continue
                 resp = handle_request_obj(extractor, req)
+                if _client_disconnected(conn):
+                    continue
                 payload = (json.dumps(resp) + "\n").encode("utf-8")
                 conn.sendall(payload)
             except OSError:
@@ -407,15 +465,16 @@ def serve_uds(socket_path: Path, extractor: MediaExtractor) -> int:
                     pass
                 work_q.task_done()
 
-    wt = threading.Thread(target=worker, daemon=True)
-    wt.start()
+    for idx, ext in enumerate(extractors):
+        wt = threading.Thread(target=worker, args=(ext,), name=f"media-worker-{idx+1}", daemon=True)
+        wt.start()
 
     while not stop_event.is_set():
         try:
             conn, _ = srv.accept()
         except OSError:
             break
-        conn.settimeout(5.0)
+        conn.settimeout(2.0)
         try:
             chunks: list[bytes] = []
             total = 0
@@ -443,12 +502,18 @@ def serve_uds(socket_path: Path, extractor: MediaExtractor) -> int:
                 continue
             # Fast-path health checks without waiting behind OCR work.
             if req.get("kind") == "health":
-                resp = handle_request_obj(extractor, req)
+                resp = handle_request_obj(primary_extractor, req)
+                resp["workers"] = worker_count
+                resp["threads"] = per_worker_threads * worker_count
                 conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                 conn.close()
                 continue
+            dl_ms = req.get("deadline_ms")
+            expires_at: float | None = None
+            if isinstance(dl_ms, (int, float)) and dl_ms > 0:
+                expires_at = time.monotonic() + (float(dl_ms) / 1000.0)
             try:
-                work_q.put_nowait((conn, req))
+                work_q.put_nowait((conn, req, expires_at))
             except queue.Full:
                 conn.sendall(b'{"protocol":1,"error":"media worker queue full","incomplete":true}\n')
                 conn.close()
@@ -472,7 +537,8 @@ def serve_uds(socket_path: Path, extractor: MediaExtractor) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Offline CPU media OCR + barcode helper for egress-guard.")
     ap.add_argument("--model-dir", required=True, help="Directory holding verified ONNX models and dictionary.")
-    ap.add_argument("--threads", type=int, default=4, help="ONNX Runtime intra-op CPU threads (default: 4).")
+    ap.add_argument("--threads", type=int, default=4, help="Total ONNX Runtime intra-op CPU thread budget (default: 4).")
+    ap.add_argument("--workers", type=int, default=2, help="Concurrent OCR workers in --serve-uds mode (1-4, default: 2).")
     ap.add_argument("--prefetch", action="store_true", help="Download and SHA-256 verify models, then exit.")
     ap.add_argument("--model-bundle", default="", help="Optional local dir or tarball for offline --prefetch.")
     ap.add_argument("--serve-uds", default="", help="Serve persistent warm daemon on UNIX domain socket path.")
@@ -483,17 +549,21 @@ def main() -> int:
     if args.prefetch:
         return prefetch_models(model_dir, args.model_bundle, args.threads)
 
-    try:
-        extractor = MediaExtractor(model_dir, threads=args.threads)
-    except Exception as exc:
-        err_payload = {"protocol": PROTOCOL_VERSION, "error": str(exc), "incomplete": True}
-        print(json.dumps(err_payload))
-        return 1
-
     if args.serve_uds:
-        return serve_uds(Path(args.serve_uds).expanduser(), extractor)
+        try:
+            return serve_uds(Path(args.serve_uds).expanduser(), model_dir, threads=args.threads, workers=args.workers)
+        except Exception as exc:
+            err_payload = {"protocol": PROTOCOL_VERSION, "error": str(exc), "incomplete": True}
+            print(json.dumps(err_payload))
+            return 1
 
     if args.stdin_json:
+        try:
+            extractor = MediaExtractor(model_dir, threads=args.threads)
+        except Exception as exc:
+            err_payload = {"protocol": PROTOCOL_VERSION, "error": str(exc), "incomplete": True}
+            print(json.dumps(err_payload))
+            return 1
         raw_in = sys.stdin.buffer.read(MAX_REQUEST_BYTES + 1)
         if len(raw_in) > MAX_REQUEST_BYTES:
             print(json.dumps({"protocol": PROTOCOL_VERSION, "error": "stdin request exceeds size limit", "incomplete": True}))

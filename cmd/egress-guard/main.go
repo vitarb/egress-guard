@@ -583,16 +583,21 @@ func cmdDoctorCheck() int {
 			fmt.Fprintln(os.Stderr, "FAIL: media OCR/barcode helper is configured in policy.toml but unavailable")
 			mediaFailed = true
 		} else {
+			tSelf := time.Now()
 			if err := runDoctorMediaSelfTests(mediaCtx, eng, ppmBin != ""); err != nil {
 				fmt.Fprintf(os.Stderr, "FAIL: media self-test failed: %v\n", err)
 				mediaFailed = true
 			} else {
-				fmt.Printf("  media verify:  PASS (independent OCR, QR, clean-image%s fixtures; zero raw echo)\n", func() string {
-					if ppmBin != "" {
-						return ", scanned-PDF"
-					}
-					return ""
-				}())
+				dtMS := time.Since(tSelf).Milliseconds()
+				extra := ""
+				if ppmBin != "" {
+					extra = ", scanned-PDF"
+				}
+				if dtMS > 3000 {
+					fmt.Printf("  media verify:  PASS (independent OCR, QR, clean-image%s fixtures; %dms — SLOW: check cgroup CPU/RAM throttling; zero raw echo)\n", extra, dtMS)
+				} else {
+					fmt.Printf("  media verify:  PASS (independent OCR, QR, clean-image%s fixtures; %dms; zero raw echo)\n", extra, dtMS)
+				}
 			}
 		}
 	}
