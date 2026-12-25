@@ -414,10 +414,72 @@ func (e *Engine) inspectUnsentAgyTranscript(transcriptPath, cwd string) (bool, s
 
 var (
 	// Inline interpreter file/archive-open patterns (python -c, node -e, ruby -e, perl -e, php -r).
-	reInlineCodeFileAccess   = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path|ZipFile|PdfReader)\s*\(\s*['"]([^'"]+)['"]`)
+	reInlineCodeFileAccess   = regexp.MustCompile(`(?i)(?:open|read_text|read_bytes|readFileSync|readFile|File\.read|file_get_contents|Path|ZipFile|PdfReader|expanduser)\s*\(\s*['"]([^'"]+)['"]`)
+	reInlinePyPathHomeJoin   = regexp.MustCompile(`(?:pathlib\.)?Path\.home\s*\(\s*\)((?:\s*/\s*(?:'[^'\r\n]+'|"[^"\r\n]+"))+)`)
+	reInlinePathSlashSegs    = regexp.MustCompile(`^\s*\)((?:\s*/\s*(?:'[^'\r\n]+'|"[^"\r\n]+"))+)`)
 	reInlinePathExistsSuffix = regexp.MustCompile(`^\s*\)\s*\.\s*exists\s*\(\s*\)`)
+	reInlineDotExistsSuffix  = regexp.MustCompile(`^\s*\)?\s*\.\s*exists\s*\(\s*\)`)
 	reInlineQuotedLiteral    = regexp.MustCompile(`'([^'\r\n]+)'|"([^"\r\n]+)"`)
+
+	reStdoutPseudoPath = regexp.MustCompile(`^(?:-|/(?:dev/(?:stdout|stderr|tty|fd/\d+)|proc/[^/]+/fd/\d+))$`)
+
+	protectedKeyGenDirs = []string{
+		"/.ssh/", "/.aws/", "/.kube/", "/.gnupg/", "/.docker/",
+		"/.config/", "/.pi/", "/.bitcoin/", "/.electrum/", "/.ethereum/", "/.solana/",
+		"/etc/ssl/", "/etc/pki/", "/etc/letsencrypt/",
+	}
 )
+
+func isStdoutPseudoPath(raw string) bool {
+	return reStdoutPseudoPath.MatchString(strings.TrimSpace(raw))
+}
+
+// canSkipKeyGenOutput validates that a write-only key/cert generation destination
+// is a concrete, non-stdout file outside protected credential directories and guard state.
+func (e *Engine) canSkipKeyGenOutput(cwd, cmd, raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isStdoutPseudoPath(trimmed) || strings.ContainsAny(trimmed, "*?[") {
+		return false
+	}
+	if e.isGuardStatePath(cwd, trimmed) {
+		return false
+	}
+	resolved := resolveHookPath(cwd, trimmed)
+	for _, candidate := range []string{trimmed, resolved} {
+		norm := "/" + strings.TrimPrefix(strings.ToLower(filepath.ToSlash(filepath.Clean(candidate))), "/")
+		for _, dir := range protectedKeyGenDirs {
+			if strings.Contains(norm, dir) {
+				return false
+			}
+		}
+	}
+	matched, ruleID, _ := IsSensitiveFilePath(resolved, e.Cfg.Policy.ExtraSensitiveFileGlobs)
+	if !matched || ruleID == "file.key-material" {
+		return true
+	}
+	if cmd == "ssh-keygen" && ruleID == "file.sensitive" {
+		switch strings.ToLower(filepath.Base(resolved)) {
+		case "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa":
+			return true
+		}
+	}
+	return false
+}
+
+func joinInlineQuotedSegments(base, segs string) string {
+	parts := []string{strings.TrimRight(base, "/")}
+	for _, m := range reInlineQuotedLiteral.FindAllStringSubmatch(segs, -1) {
+		seg := m[1]
+		if seg == "" {
+			seg = m[2]
+		}
+		seg = strings.TrimLeft(seg, "/")
+		if seg != "" {
+			parts = append(parts, seg)
+		}
+	}
+	return strings.Join(parts, "/")
+}
 
 func isIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
@@ -425,7 +487,8 @@ func isIdentByte(b byte) bool {
 
 // inlineReadPaths extracts concrete file operands from inline interpreter code
 // (python -c, node -e, ruby -e, perl -e, php -r), exempting literal Python
-// Path('<path>').exists() checks while preserving actual reads and guard-state paths.
+// Path('<path>').exists() and Path.home() / '<path>' .exists() checks while
+// preserving actual reads and guard-state paths.
 func (e *Engine) inlineReadPaths(cwd, code string) []string {
 	var out []string
 	for _, idx := range reInlineCodeFileAccess.FindAllStringSubmatchIndex(code, -1) {
@@ -443,8 +506,31 @@ func (e *Engine) inlineReadPaths(cwd, code string) []string {
 		before := code[:fullStart]
 		trimmed := strings.TrimSuffix(before, "pathlib.")
 		isPyPath := fn == "Path" && (trimmed == "" || (!isIdentByte(trimmed[len(trimmed)-1]) && trimmed[len(trimmed)-1] != '.'))
-		if isPyPath && pathStart > 0 && pathEnd < len(code) && code[pathStart-1] == code[pathEnd] &&
-			reInlinePathExistsSuffix.MatchString(code[fullEnd:]) && !e.isGuardStatePath(cwd, path) {
+		tail := code[fullEnd:]
+		joined := false
+		if isPyPath && pathStart > 0 && pathEnd < len(code) && code[pathStart-1] == code[pathEnd] {
+			if sm := reInlinePathSlashSegs.FindStringSubmatchIndex(tail); len(sm) >= 4 {
+				path = joinInlineQuotedSegments(path, tail[sm[2]:sm[3]])
+				tail = tail[sm[1]:]
+				joined = true
+			}
+			existsOnly := (!joined && reInlinePathExistsSuffix.MatchString(tail)) || (joined && reInlineDotExistsSuffix.MatchString(tail))
+			if existsOnly && !e.isGuardStatePath(cwd, path) {
+				continue
+			}
+		}
+		out = append(out, path)
+	}
+	for _, idx := range reInlinePyPathHomeJoin.FindAllStringSubmatchIndex(code, -1) {
+		if len(idx) < 4 {
+			continue
+		}
+		fullStart, fullEnd := idx[0], idx[1]
+		if fullStart > 0 && (isIdentByte(code[fullStart-1]) || code[fullStart-1] == '.') {
+			continue
+		}
+		path := joinInlineQuotedSegments("~", code[idx[2]:idx[3]])
+		if reInlineDotExistsSuffix.MatchString(code[fullEnd:]) && !e.isGuardStatePath(cwd, path) {
 			continue
 		}
 		out = append(out, path)
@@ -1547,6 +1633,15 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 
 			cmdReadsContainers := (isContainerReadingCmd(cmdBase) && !archiveSkipContent) || isPythonArchiveModule(cmdBase, args)
 			for _, item := range shellOperands(cmdBase, args, tailWords, pipedToXargs) {
+				if item.keyGenOutput != keyGenNone {
+					if item.keyGenOutput == keyGenPrivateOutput && isStdoutPseudoPath(item.raw) {
+						addShellBlock(cmdBase, "file.key-material", "Key-generation command writes private key directly to stdout", cmdBase+":keyout:"+item.raw)
+						continue
+					}
+					if e.canSkipKeyGenOutput(cwd, cmdBase, item.raw) {
+						continue
+					}
+				}
 				knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(item.raw) || strings.HasPrefix(item.raw, "~/")
 				expand := knownDir && item.expand
 				checkContainers := cmdReadsContainers && !item.pathOnly

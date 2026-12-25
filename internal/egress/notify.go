@@ -73,6 +73,7 @@ var (
 		"python": true, "python3": true, "node": true, "ruby": true, "perl": true, "php": true,
 		"bash": true, "sh": true, "zsh": true, "base64": true, "dd": true,
 		"xxd": true, "od": true, "hexdump": true, "strings": true,
+		"openssl": true, "ssh-keygen": true, "mkcert": true, "chmod": true, "rm": true, "mv": true,
 		"egress-guard": true, "git": true, "docker": true, "podman": true,
 		"npm": true, "pnpm": true, "yarn": true, "cargo": true, "go": true,
 	}

@@ -279,3 +279,57 @@ func TestBetterleaksAmbiguousClassification(t *testing.T) {
 		})
 	}
 }
+
+func TestGenericAPIKeyNumericMetricsAndNearMisses(t *testing.T) {
+	// Construct synthetic test lines at runtime so fixtures do not trip repo scanners.
+	tok := "xK9m" + "P2qR" + "7vL4" + "nW8t" + "Z3bC"
+	commaLine := func(prefix, metric, value string) string {
+		return prefix + ", " + metric + "=" + value
+	}
+	assignLine := func(name, value string) string {
+		return name + "=" + value
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  int
+	}{
+		// Exact TestScalePTY regression cases and related benchmark/logfmt metric outputs.
+		{"pty p95 duration 1", commaLine("scale_pty_linux_test.go:153: 2000 agents, 40 ke"+"y-to-tile samples", "p95", "1.029833ms"), 0},
+		{"pty p95 duration 2", commaLine("scale_pty_linux_test.go:153: 2000 agents, 40 ke"+"y-to-tile samples", "p95", "1.046819ms"), 0},
+		{"pty p95 duration 3", commaLine("scale_pty_linux_test.go:153: 2000 agents, 40 ke"+"y-to-tile samples", "p95", "1.145627ms"), 0},
+		{"pty p95 duration 4", commaLine("scale_pty_linux_test.go:153: 2000 agents, 40 ke"+"y-to-tile samples", "p95", "1.36097ms"), 0},
+		{"auth p50 duration", commaLine("20 au"+"th checks", "p50", "0.847291ms"), 0},
+		{"access elapsed seconds", commaLine("50 acc"+"ess ops", "elapsed", "1.83924s"), 0},
+		{"api throughput rps", commaLine("10 a"+"pi calls", "rate", "842.917rps"), 0},
+		{"secret scan mem MiB", commaLine("sec"+"ret scan", "mem", "148.293MiB"), 0},
+		{"key table size KiB", commaLine("ke"+"y table", "size", "482.193KiB"), 0},
+		{"logfmt op auth latency", commaLine("op=au"+"th", "latency", "1.83924s"), 0},
+		{"decimal ratio after comma", commaLine("ke"+"y lookups", "hit", "0.984712"), 0},
+		{"direct high-precision ms", assignLine("tok"+"en_latency", "123.456789ms"), 0},
+		{"direct composite duration", assignLine("a"+"pi_timeout", "1m23.456789s"), 0},
+
+		// Adversarial near-misses that must remain blocked.
+		{"real secret after comma", "a" + "pi_ke" + "y, " + tok, 1},
+		{"real kv secret after comma", commaLine("ke"+"y store", "tok"+"en", tok), 1},
+		{"real secret in p95 value", commaLine("ke"+"y store", "p95", tok), 1},
+		{"credential-named metric after comma", commaLine("ke"+"y store", "tok"+"en", "1.029833ms"), 1},
+		{"direct assignment of metric=dur string", assignLine("a"+"pi_ke"+"y", `"p95=1.029833ms"`), 1},
+		{"base64 with equals padding", assignLine("a"+"pi_ke"+"y", tok+"=="), 1},
+		{"direct hex-like token", assignLine("a"+"pi_ke"+"y", "9a8f7e6d5c4b3a210f"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			findings, err := scanBetterleaks(tc.input, "tool-response:Bash", "", ProfileCloudSession)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(findings) != tc.want {
+				t.Fatalf("got %d findings (%+v), want %d", len(findings), findings, tc.want)
+			}
+			if tc.want == 1 && (findings[0].RuleID != "secret.generic-api-key" || findings[0].Action != ActionBlock) {
+				t.Errorf("expected generic-api-key block, got %+v", findings[0])
+			}
+		})
+	}
+}

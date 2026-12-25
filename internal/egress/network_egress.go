@@ -796,6 +796,26 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 				archiveSkip, archiveIdx, archiveMembers := parseArchiveCmd(cb, cargs)
 				metadataOnly := isMetadataOnlyShellCmd(cb, cargs, pipedToXargs) || archiveSkip
 				for _, item := range shellOperands(cb, cargs, tailWords, pipedToXargs) {
+					if item.keyGenOutput != keyGenNone {
+						if item.keyGenOutput == keyGenPrivateOutput && isStdoutPseudoPath(item.raw) {
+							*blocked = append(*blocked, Finding{
+								RuleID:      "file.key-material",
+								Category:    "secret",
+								Description: "Key-generation command writes private key directly to stdout",
+								Action:      ActionBlock,
+								Profile:     ProfileCloudSession,
+								Location:    "shell-egress",
+								Fingerprint: FingerprintValue("file.key-material", cb+":keyout:"+item.raw),
+								Redacted:    "<REDACTED:CMD>",
+								Source:      "hook",
+							})
+							diag.recordBlock(cb, "", 0, false)
+							continue
+						}
+						if e.canSkipKeyGenOutput(cwd, cb, item.raw) {
+							continue
+						}
+					}
 					mode := shellReadUpload
 					if metadataOnly || item.pathOnly {
 						mode = shellReadPathOnly

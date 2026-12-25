@@ -7,13 +7,22 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
+type keyGenOutputKind uint8
+
+const (
+	keyGenNone keyGenOutputKind = iota
+	keyGenPrivateOutput
+	keyGenPublicOutput
+)
+
 // Retain original indexes for archive member selection and the distinction
 // between a shell expansion and a pattern interpreted by a search tool.
 type shellOperand struct {
-	raw      string
-	argIndex int
-	expand   bool
-	pathOnly bool
+	raw          string
+	argIndex     int
+	expand       bool
+	pathOnly     bool
+	keyGenOutput keyGenOutputKind
 }
 
 func staticPattern(word *syntax.Word) bool {
@@ -203,6 +212,118 @@ func isGitCheckIgnore(args []string) bool {
 	return true
 }
 
+// keyGenOutputOperands marks write-only output file indices for key/certificate
+// generation commands (e.g. `openssl req -newkey ... -keyout <path> -out <path>`).
+// Input flags (-in, -key, -inkey, -CAkey, -config, etc.) are never marked so
+// reading existing key material remains blocked.
+func keyGenOutputOperands(cmd string, args []string) map[int]keyGenOutputKind {
+	switch cmd {
+	case "openssl":
+		if len(args) < 2 {
+			return nil
+		}
+		sub := args[0]
+		switch sub {
+		case "req":
+			if !slices.Contains(args[1:], "-newkey") {
+				return nil
+			}
+			var out map[int]keyGenOutputKind
+			for i := 1; i < len(args)-1; i++ {
+				switch args[i] {
+				case "-keyout":
+					if out == nil {
+						out = make(map[int]keyGenOutputKind)
+					}
+					out[i+1] = keyGenPrivateOutput
+					i++
+				case "-out":
+					if out == nil {
+						out = make(map[int]keyGenOutputKind)
+					}
+					out[i+1] = keyGenPublicOutput
+					i++
+				}
+			}
+			return out
+		case "genrsa", "genpkey":
+			var out map[int]keyGenOutputKind
+			for i := 1; i < len(args)-1; i++ {
+				if args[i] == "-out" {
+					if out == nil {
+						out = make(map[int]keyGenOutputKind)
+					}
+					out[i+1] = keyGenPrivateOutput
+					i++
+				}
+			}
+			return out
+		case "ecparam":
+			if !slices.Contains(args[1:], "-genkey") {
+				return nil
+			}
+			var out map[int]keyGenOutputKind
+			for i := 1; i < len(args)-1; i++ {
+				if args[i] == "-out" {
+					if out == nil {
+						out = make(map[int]keyGenOutputKind)
+					}
+					out[i+1] = keyGenPrivateOutput
+					i++
+				}
+			}
+			return out
+		}
+	case "ssh-keygen":
+		// Only allow -f <path> in pure key-generation mode; any read/export/query/edit flag disqualifies it.
+		fileIdx := -1
+		for i := 0; i < len(args); i++ {
+			a := args[i]
+			if a == "--" {
+				break
+			}
+			if a == "-f" {
+				if i+1 < len(args) {
+					fileIdx = i + 1
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(a, "-") && len(a) > 1 {
+				for j := 1; j < len(a); j++ {
+					switch a[j] {
+					case 'y', 'e', 'l', 'p', 'B', 'F', 'H', 'R', 'L', 'K', 'i', 's', 'Q', 'Y', 'c', 'E', 'G', 'T', 'M', 'A', 'k', 'r':
+						return nil
+					}
+				}
+			}
+		}
+		if fileIdx >= 0 {
+			return map[int]keyGenOutputKind{fileIdx: keyGenPrivateOutput}
+		}
+	case "mkcert":
+		var out map[int]keyGenOutputKind
+		for i := 0; i < len(args)-1; i++ {
+			switch args[i] {
+			case "-key-file":
+				if out == nil {
+					out = make(map[int]keyGenOutputKind)
+				}
+				out[i+1] = keyGenPrivateOutput
+				i++
+			case "-cert-file":
+				if out == nil {
+					out = make(map[int]keyGenOutputKind)
+				}
+				out[i+1] = keyGenPublicOutput
+				i++
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func shellOperands(cmd string, args []string, words []*syntax.Word, pipedToXargs bool) []shellOperand {
 	switch cmd {
 	case "rg", "grep", "egrep", "fgrep", "ag", "ack":
@@ -217,11 +338,16 @@ func shellOperands(cmd string, args []string, words []*syntax.Word, pipedToXargs
 		}
 	}
 	namesOnly := cmd == "find" && !pipedToXargs && !findInvokesCommand(args)
+	keyGenOutputs := keyGenOutputOperands(cmd, args)
 	var out []shellOperand
 	endFlags := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if cmd == "printf" && i == 0 && len(args) > 1 && strings.Contains(a, "%") {
+			continue
+		}
+		if kgKind := keyGenOutputs[i]; kgKind != keyGenNone {
+			out = append(out, shellOperand{raw: a, argIndex: i, expand: words[i].Lit() == a, keyGenOutput: kgKind})
 			continue
 		}
 		if !endFlags && strings.HasPrefix(a, "-") && !strings.Contains(a, "=") {

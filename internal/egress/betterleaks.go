@@ -39,7 +39,40 @@ var (
 	// reCorroboratedAuthArg detects explicit identity context in the first argument of a login/auth call.
 	reCorroboratedAuthArg = regexp.MustCompile(`(?:(?i)(?:^|[^a-z0-9])(?:user(?:[_.-]?name)?|account|email|uid|login[_.-]?name|passwd|password|creds?|credentials?)(?:$|[^a-z0-9])|(?:userName|userEmail|userId|accountId|accountName|emailAddr|emailAddress|loginName))`)
 	reEmailArgLiteral     = regexp.MustCompile(`^["'` + "`" + `][^@\s"'` + "`" + `]+@[^@\s"'` + "`" + `]+\.[^@\s"'` + "`" + `]+["'` + "`" + `]$`)
+
+	// Strict numeric measurements with explicit duration/size/frequency/rate units
+	// (never bare unitless integers, hex strings, or opaque tokens).
+	reNumericMeasurement = regexp.MustCompile(`^-?\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|KiB|MiB|GiB|TiB|PiB|kB|KB|MB|GB|TB|PB|Hz|kHz|MHz|GHz|rps|qps|ops|fps|bps|kbps|Mbps|Gbps)$`)
+	reCompositeDuration  = regexp.MustCompile(`^(?:\d+h)?(?:\d+m)?\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s)$`)
+	reDecimalFloat       = regexp.MustCompile(`^-?\d+\.\d+$`)
+	reMetricKeyName      = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.-]{0,31}$`)
+	reMetricSecretHint   = regexp.MustCompile(`(?i)(?:key|token|secret|auth|pass|pwd|cred|api|bearer|cookie|session|sig|jwt|pat|oauth|private|hmac)`)
 )
+
+func isNumericMeasurementValue(val string) bool {
+	return reNumericMeasurement.MatchString(val) || reCompositeDuration.MatchString(val)
+}
+
+// isCommaBridgedMetricKV returns true when Betterleaks' generic-api-key bare-comma
+// branch bridges a prose/logfmt keyword across a comma into a non-secret metric
+// key-value measurement token (e.g. a latency duration, size, or decimal ratio).
+func isCommaBridgedMetricKV(full, val string) bool {
+	lhs, rhs, ok := strings.Cut(val, "=")
+	if !ok || lhs == "" || rhs == "" || strings.Contains(rhs, "=") {
+		return false
+	}
+	idx := strings.LastIndex(full, val)
+	if idx <= 0 {
+		return false
+	}
+	if !strings.HasSuffix(strings.TrimSpace(full[:idx]), ",") {
+		return false
+	}
+	if !reMetricKeyName.MatchString(lhs) || reMetricSecretHint.MatchString(lhs) {
+		return false
+	}
+	return isNumericMeasurementValue(rhs) || reDecimalFloat.MatchString(rhs)
+}
 
 func isLoginDBusObjectPath(full, val string) bool {
 	return reLoginDBusObjectPath.MatchString(val) && reLoginDBusCallPrefix.MatchString(strings.TrimSpace(full))
@@ -208,6 +241,9 @@ func isObviousPlaceholder(f blreport.Finding, location string) bool {
 			return true
 		}
 		if reGoSumHash.MatchString(val) || reGoSumHash.MatchString(strings.TrimSpace(f.Match.Full)) {
+			return true
+		}
+		if f.RuleID == "generic-api-key" && (isNumericMeasurementValue(val) || isCommaBridgedMetricKV(f.Match.Full, val)) {
 			return true
 		}
 		if f.RuleID == "generic-api-key" && isLockfileLocation(location) {
