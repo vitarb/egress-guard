@@ -15,11 +15,11 @@ Security & UX guarantees:
   - Layered strictly on `egress-guard unlock --json`, `events --json`, `pause`/`resume`, and
     `investigate --probe/--print-diagnostic`; never reads `pii-private.toml`, transcripts,
     window titles, or raw secrets.
-  - At most six top-level rows. A single lock opens directly, while multiple locks
-    and coalesced recent blocks have bounded submenus.
+  - The main menu shows up to three locked sessions and four recent block groups.
+    Additional locks go under More Locked Sessions. Empty sections stay hidden.
   - Portable GTK submenus on every locked session and recent block (work across both X11
-    `Gtk.StatusIcon` and Wayland/SNI) with plain-English explanation, one-click
-    `Investigate with <Harness>`, `Jump to Window` / `Open Session in Terminal`, and
+    `Gtk.StatusIcon` and Wayland/SNI) with plain-English explanations, an
+    `Investigate with` submenu, `Jump to Window` / `Open Session in Terminal`, and
     `Copy Diagnostic Summary`.
   - Operator pause/disable submenu (`15m`, `1h`, or until re-enabled) with one-click
     top-level `Resume Protection` when paused; Git hooks always remain active.
@@ -49,6 +49,7 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 ALERT_WINDOW_SECONDS = 300
 COALESCE_WINDOW_SECONDS = 300
+MAX_INLINE_LOCKS = 3
 MAX_LOCKED_ROWS = 17
 MAX_RECENT_GROUPS = 4
 MAX_MENU_LINE_CHARS = 74
@@ -287,6 +288,18 @@ def truncate_label(text: str, max_len: int = MAX_MENU_LINE_CHARS) -> str:
     if len(s) <= max_len:
         return s
     return s[: max(1, max_len - 1)].rstrip() + "…"
+
+
+def activity_label(record: dict[str, Any], reason: str, age: str, *, suffix: str = "") -> str:
+    """Keep the cause, repeat count and age visible even for long workspace names."""
+    harness = truncate_label(record.get("harness_display") or record.get("harness") or "Agent", 16)
+    workspace = sanitize_menu_text(record.get("workspace") or "")
+    parts = [harness]
+    if workspace and workspace != "session":
+        parts.append(truncate_label(workspace, 18))
+    prefix = " · ".join(parts) + " · "
+    tail = suffix + (f" · {age}" if age else "")
+    return prefix + truncate_label(reason, MAX_MENU_LINE_CHARS - len(prefix) - len(tail)) + tail
 
 
 def wrap_menu_lines(text: str, width: int = 62, max_lines: int = 2) -> list[str]:
@@ -781,27 +794,31 @@ def compact_remaining(ts: str, now: dt.datetime) -> str:
     return f"{secs // 3600}h{(secs % 3600) // 60:02d}m"
 
 
-def resolve_investigate_label(probe: dict[str, Any], source_harness: str = "") -> str | None:
-    """Pick the investigator display label for a specific incident or locked session."""
-    if not isinstance(probe, dict) or not probe:
-        return None
-    if probe.get("has_custom_command"):
-        return str(probe.get("default_display") or "Custom Command")
-
-    configured = normalize_harness_key(str(probe.get("configured_harness") or "auto"))
-    available = [str(x).strip().lower() for x in (probe.get("available") or []) if x]
-    display_names = probe.get("display_names") if isinstance(probe.get("display_names"), dict) else {}
-
-    if configured and configured != "auto":
-        if configured in available:
-            return str(display_names.get(configured) or probe.get("default_display") or configured)
-        return None
-
-    src = normalize_harness_key(source_harness)
-    if src and src in available:
-        return str(display_names.get(src) or src)
-    default_disp = str(probe.get("default_display") or "").strip()
-    return default_disp or None
+def investigation_choices(
+    probe: dict[str, Any], source_harness: str, target: list[str],
+) -> list[tuple[str, list[str]]]:
+    """Offer installed investigators, keeping the CLI's preferred choice first."""
+    if not target:
+        return []
+    available = list(probe.get("available") or [])
+    names = probe.get("display_names") or {}
+    preferred = probe.get("default_harness")
+    choices = []
+    if preferred == "custom":
+        # Omitting --harness is how the CLI selects the configured command.
+        label = probe.get("default_display") or "Custom Command"
+        choices.append((truncate_label(f"Custom · {label}", 60), target))
+    elif probe.get("configured_harness", "auto") == "auto":
+        source = normalize_harness_key(source_harness)
+        if source in available:
+            preferred = source
+    if preferred in available:
+        available.remove(preferred)
+        available.insert(0, preferred)
+    for harness in available:
+        label = truncate_label(names.get(harness) or harness, 60)
+        choices.append((label, [*target, "--harness", harness]))
+    return choices
 
 
 def open_investigate_in_terminal(eg_bin: str, extra_args: list[str]) -> bool:
@@ -964,21 +981,12 @@ def build_event_submenu_model(
         meta_lines.append(truncate_label(f"Session  {short_session_tag(sid)}", 64))
 
     ev_id = str(ev.get("id") or "").strip()
-    probe = snap.get("investigate_probe") or {}
-    inv_label = resolve_investigate_label(probe, str(ev.get("harness") or ""))
-    investigate_verb = "Investigate latest with" if int(ev.get("count") or 1) > 1 else "Investigate with"
-
-    investigate_action: dict[str, Any]
-    if not ev_id:
-        investigate_action = {"enabled": False, "label": "Investigate unavailable (legacy event)", "args": []}
-    elif not term_bin or not inv_label:
-        investigate_action = {"enabled": False, "label": "Investigate unavailable (no terminal/harness)", "args": []}
-    else:
-        investigate_action = {
-            "enabled": True,
-            "label": truncate_label(f"{investigate_verb} {inv_label}", 60),
-            "args": ["--event-id", ev_id],
-        }
+    if int(ev.get("count") or 1) > 1:
+        meta_lines.append(f"Latest of {int(ev['count'])} blocks")
+    choices = investigation_choices(
+        snap.get("investigate_probe") or {}, str(ev.get("harness") or ""),
+        ["--event-id", ev_id] if ev_id and term_bin else [],
+    )
 
     wid = str(ev.get("window_id") or "").strip()
     live_windows = snap.get("live_windows") or {}
@@ -998,7 +1006,7 @@ def build_event_submenu_model(
     return {
         "summary_lines": summary_lines,
         "meta_lines": meta_lines,
-        "investigate": investigate_action,
+        "investigate": choices,
         "nav": nav_action,
     }
 
@@ -1217,6 +1225,12 @@ def run_self_test(eg_bin: str) -> int:
         print(f"FAIL: coalesce_events did not preserve rule order: {grouped[1]['rules']}", file=sys.stderr)
         return 1
 
+    # Long names must not push a repeated block's cause, count, or age off the row.
+    row = activity_label({**grouped[1], "workspace": "test\n" + "x" * 120}, "Archive limit", "2m", suffix=" ×2")
+    if len(row) > MAX_MENU_LINE_CHARS or "\n" in row or not row.endswith("Archive limit ×2 · 2m"):
+        print(f"FAIL: unexpected recent block label: {row}", file=sys.stderr)
+        return 1
+
     # Verify new sanitized reason codes map cleanly in tray labels.
     if friendly_event_label({"decision": "deny", "rules": ["secret.generic-password"], "reason_code": "policy.ambiguous"}) != "Ambiguous match":
         print("FAIL: policy.ambiguous tray label mismatch", file=sys.stderr)
@@ -1225,22 +1239,29 @@ def run_self_test(eg_bin: str) -> int:
         print("FAIL: shell.glob_unresolved tray label mismatch", file=sys.stderr)
         return 1
 
-    # Verify resolve_investigate_label honors configured > source > default preference.
+    # Explicit selection must preserve the incident source and override the launcher only.
     mock_probe = {
         "configured_harness": "auto",
         "available": ["agy", "codex"],
         "display_names": {"agy": "Antigravity", "codex": "Codex"},
         "default_harness": "agy",
-        "default_display": "Antigravity",
     }
-    if resolve_investigate_label(mock_probe, "Codex") != "Codex":
-        print("FAIL: resolve_investigate_label should prefer originating harness when auto", file=sys.stderr)
+    target = ["--session-id", "ses-1", "--source-harness", "codex"]
+    expected = [("Antigravity", [*target, "--harness", "agy"]), ("Codex", [*target, "--harness", "codex"])]
+    configured = {**mock_probe, "configured_harness": "agy"}
+    if investigation_choices(configured, "Codex", target) != expected:
+        print("FAIL: configured investigator should come first without hiding other choices", file=sys.stderr)
         return 1
-    if resolve_investigate_label({**mock_probe, "configured_harness": "agy"}, "Codex") != "Antigravity":
-        print("FAIL: resolve_investigate_label should honor explicit configured harness", file=sys.stderr)
+    missing = {**mock_probe, "configured_harness": "claude", "default_harness": ""}
+    if investigation_choices(missing, "Codex", target) != expected:
+        print("FAIL: missing configured investigator hid installed choices", file=sys.stderr)
         return 1
-    if resolve_investigate_label({**mock_probe, "configured_harness": "claude"}, "Codex") is not None:
-        print("FAIL: missing configured harness should return None", file=sys.stderr)
+    custom = {**mock_probe, "default_harness": "custom", "default_display": "launcher"}
+    if investigation_choices(custom, "Codex", target) != [("Custom · launcher", target), *expected]:
+        print("FAIL: unexpected custom investigator choices", file=sys.stderr)
+        return 1
+    if investigation_choices({}, "Codex", target) or investigation_choices(mock_probe, "Codex", []):
+        print("FAIL: investigation requires an available launcher and an explicit target", file=sys.stderr)
         return 1
 
     # Verify submenu model stays bounded on hostile long/control-char strings.
@@ -1253,7 +1274,10 @@ def run_self_test(eg_bin: str) -> int:
         {"investigate_probe": mock_probe, "live_windows": {}},
         "/usr/bin/xterm",
     )
-    if not model["investigate"]["enabled"] or "Investigate latest with Codex" != model["investigate"]["label"]:
+    if model["investigate"] != [
+        ("Codex", ["--event-id", "bbb222", "--harness", "codex"]),
+        ("Antigravity", ["--event-id", "bbb222", "--harness", "agy"]),
+    ]:
         print(f"FAIL: unexpected submenu model: {model}", file=sys.stderr)
         return 1
     if any("\n" in ln or len(ln) > 64 for ln in model["summary_lines"]):
@@ -1333,9 +1357,7 @@ class EgressTrayApp:
         item.set_sensitive(False)
         menu.append(item)
 
-    def _build_session_item(
-        self, rec: dict[str, Any], label: str, details: str, term_bin: str | None,
-    ) -> Any:
+    def _build_session_item(self, rec: dict[str, Any], label: str, term_bin: str | None) -> Any:
         Gtk = self.Gtk
         mode = str(rec.get("mode") or "grounded")
         harness_key = str(rec.get("harness") or "")
@@ -1350,7 +1372,7 @@ class EgressTrayApp:
         row = Gtk.MenuItem(label=label)
         sub = Gtk.Menu()
 
-        self._add_insensitive(sub, truncate_label(details, 60))
+        self._add_insensitive(sub, truncate_label(rec.get("summary") or "Policy lock", 60))
         sub.append(Gtk.SeparatorMenuItem())
 
         # Focus the live window, or open the session in a terminal if closed.
@@ -1367,14 +1389,12 @@ class EgressTrayApp:
         else:
             self._add_insensitive(sub, "Window unavailable")
 
-        inv_label = resolve_investigate_label(self.snapshot.get("investigate_probe") or {}, harness_key)
-        if term_bin and inv_label and sid:
-            inv_args = ["--session-id", sid]
+        if term_bin and sid:
+            target = ["--session-id", sid]
             if harness_key:
-                inv_args += ["--source-harness", harness_key]
-            inv_item = Gtk.MenuItem(label=truncate_label(f"Investigate with {inv_label}", 60))
-            inv_item.connect("activate", lambda _w, a=inv_args: open_investigate_in_terminal(self.eg_bin, a))
-            sub.append(inv_item)
+                target += ["--source-harness", harness_key]
+            choices = investigation_choices(self.snapshot["investigate_probe"], harness_key, target)
+            self._append_investigators(sub, choices)
 
         sub.append(Gtk.SeparatorMenuItem())
 
@@ -1399,20 +1419,13 @@ class EgressTrayApp:
 
     def _build_event_item(self, ev: dict[str, Any], now: dt.datetime, term_bin: str | None) -> Any:
         Gtk = self.Gtk
-        harness = str(ev.get("harness") or "Agent")
-        ws = str(ev.get("workspace") or "")
-        lbl = str(ev.get("label") or "Policy block")
-        cnt = f" ×{ev['count']}" if int(ev.get("count") or 1) > 1 else ""
+        reason = str(ev.get("label") or "Policy block")
+        if ev.get("urgency") == "critical":
+            reason = "Critical · " + reason
+        count = int(ev.get("count") or 1)
         age = compact_age(str(ev.get("timestamp") or ""), now)
-        urgency = "Critical · " if ev.get("urgency") == "critical" else ""
-        parts = [harness]
-        if ws and ws != "session":
-            parts.append(ws)
-        parts.append(f"{lbl}{cnt}")
-        if age:
-            parts.append(age)
-        row_text = truncate_label(urgency + " · ".join(parts))
-        row = Gtk.MenuItem(label=row_text)
+        label = activity_label(ev, reason, age, suffix=f" ×{count}" if count > 1 else "")
+        row = Gtk.MenuItem(label=label)
 
         model = build_event_submenu_model(ev, self.snapshot, term_bin)
         sub = Gtk.Menu()
@@ -1424,13 +1437,10 @@ class EgressTrayApp:
                 self._add_insensitive(sub, ln)
 
         sub.append(Gtk.SeparatorMenuItem())
-        inv = model["investigate"]
-        if inv["enabled"]:
-            inv_item = Gtk.MenuItem(label=inv["label"])
-            inv_item.connect("activate", lambda _w, a=inv["args"]: open_investigate_in_terminal(self.eg_bin, a))
-            sub.append(inv_item)
+        if ev.get("id"):
+            self._append_investigators(sub, model["investigate"])
         else:
-            self._add_insensitive(sub, inv["label"])
+            self._add_insensitive(sub, "Investigate unavailable (legacy event)")
 
         nav = model["nav"]
         if nav is not None:
@@ -1467,41 +1477,37 @@ class EgressTrayApp:
         menu.append(row)
         return sub
 
+    def _append_investigators(self, menu: Any, choices: list[tuple[str, list[str]]]) -> None:
+        if not choices:
+            self._add_insensitive(menu, "Investigate unavailable (no terminal/harness)")
+            return
+        sub = self._submenu(menu, "Investigate with")
+        for label, args in choices:
+            item = self.Gtk.MenuItem(label=label)
+            item.connect("activate", lambda _w, argv=args: open_investigate_in_terminal(self.eg_bin, argv))
+            sub.append(item)
+
     def _append_sessions(self, menu: Any, now: dt.datetime, term_bin: str | None) -> None:
         locks = self.snapshot["locked"]
-        single = len(locks) == 1
-        target = menu if single else self._submenu(menu, f"Locked Sessions ({len(locks)})")
+        # The snapshot orders quarantines first, then the newest grounded sessions.
         rows = []
         for rec in locks[:MAX_LOCKED_ROWS]:
             mode = "Quarantined" if rec.get("mode") == "quarantined" else "Grounded"
-            harness = str(rec.get("harness_display") or rec.get("harness") or "Agent")
-            ws = str(rec.get("workspace") or "").strip()
-            if ws == "session":
-                ws = ""
-            summary = str(rec.get("summary") or "Policy lock")
+            rules = rec.get("rule_ids") or []
+            reason = f"{mode} · {friendly_rule_label(rules[0])}" if rules else mode
             age = compact_age(str(rec.get("locked_at") or ""), now)
-            if single:
-                label = truncate_label(f"{mode} · {harness}", 32)
-                details = [ws, summary, age]
-            else:
-                label = truncate_label(" · ".join(filter(None, [harness, ws, age])), 48)
-                details = [summary]
-            rows.append((mode, label, " · ".join(filter(None, details)), rec))
+            rows.append((activity_label(rec, reason, age), rec, reason, age))
 
-        # The snapshot already places quarantines first. Compare visible labels
-        # so truncation cannot make two different sessions indistinguishable.
-        counts = Counter((mode, label) for mode, label, _, _ in rows)
-        previous = None
-        for mode, label, details, rec in rows:
-            if not single and mode != previous:
-                if previous:
-                    target.append(self.Gtk.SeparatorMenuItem())
-                self._add_insensitive(target, mode)
-                previous = mode
-            if counts[mode, label] > 1:
+        # Disambiguate only rows that look alike after truncation.
+        counts = Counter(row[0] for row in rows)
+        target = menu
+        for index, (label, rec, reason, age) in enumerate(rows):
+            if index == MAX_INLINE_LOCKS:
+                target = self._submenu(menu, f"More Locked Sessions ({len(locks) - index})")
+            if counts[label] > 1:
                 tag = short_session_tag(str(rec.get("session_id") or ""))
-                label = truncate_label(f"{label} · #{tag}")
-            target.append(self._build_session_item(rec, label, details, term_bin))
+                label = activity_label(rec, reason, age, suffix=f" · #{sanitize_menu_text(tag)}")
+            target.append(self._build_session_item(rec, label, term_bin))
         if len(locks) > len(rows):
             self._add_insensitive(target, f"{len(locks) - len(rows)} more · see egress-guard unlock")
 
@@ -1534,27 +1540,28 @@ class EgressTrayApp:
                     item.connect("activate", lambda _w, d=duration: self._do_pause(d))
                     pause.append(item)
 
-        show_locks = snap["ok"] and bool(snap["locked"])
-        if show_locks or snap["events"]:
+        if snap["ok"] and snap["locked"]:
             menu.append(Gtk.SeparatorMenuItem())
-        if show_locks:
+            self._add_insensitive(menu, "LOCKED SESSIONS")
             self._append_sessions(menu, now, term_bin)
         if snap["events"]:
-            recent = self._submenu(menu, "Recent Blocks")
+            menu.append(Gtk.SeparatorMenuItem())
+            self._add_insensitive(menu, "RECENT BLOCKS")
             for ev in snap["events"]:
-                recent.append(self._build_event_item(ev, now, term_bin))
-            recent.append(Gtk.SeparatorMenuItem())
-            clear = Gtk.MenuItem(label="Clear Recent Events")
+                menu.append(self._build_event_item(ev, now, term_bin))
+            clear = Gtk.MenuItem(label="Clear All Alerts")
             clear.connect("activate", lambda _w: self._do_clear_events())
-            recent.append(clear)
+            menu.append(clear)
 
         menu.append(Gtk.SeparatorMenuItem())
+        more = self._submenu(menu, "More")
         refresh = Gtk.MenuItem(label="Refresh")
         refresh.connect("activate", lambda _w: self.refresh_now())
-        menu.append(refresh)
+        more.append(refresh)
+        more.append(Gtk.SeparatorMenuItem())
         quit_item = Gtk.MenuItem(label="Quit Applet")
         quit_item.connect("activate", lambda _w: Gtk.main_quit())
-        menu.append(quit_item)
+        more.append(quit_item)
         menu.show_all()
         return menu
 

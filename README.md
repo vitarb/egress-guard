@@ -275,8 +275,10 @@ Config files live under `~/.config/egress-guard/` (all optional; safe defaults w
 - **Portable Linux system tray applet** ([egress-guard-tray.py](integrations/tray/egress-guard-tray.py), [systemd example](examples/egress-guard-tray.service.example)):
   - 4-state shield icon (**Armed** / **Paused** / **Locked** / **Recent Alert**), auto-selecting GTK3 `StatusIcon` (X11/i3bar/XFCE/Polybar) or `AyatanaAppIndicator3` (Wayland/GNOME/KDE/Waybar).
   - **Pause Protection** for 15 minutes, 1 hour, or until you choose **Resume Protection**. Git hooks stay active. **Quit Applet** closes only the tray UI.
-  - A single lock opens directly from the main menu. **Locked Sessions** groups multiple locks with quarantined sessions first. Open a session to see the reason, jump to its window or terminal, investigate it, or clear that specific lock.
-  - **Recent Blocks** groups repeated events. Open a block to see the explanation and inspection details, investigate in a fresh read-only chat, or copy a diagnostic summary. **Clear Recent Events** is at the bottom of this submenu. Empty sections stay hidden.
+  - **Locked Sessions** shows up to three sessions, with quarantined sessions first. Open a row to see the full reason, jump to the session, investigate it, or clear its lock. Additional locks appear in **More Locked Sessions**.
+  - **Recent Blocks** shows up to four groups with the harness, workspace, reason, repeat count, and age. Open a row to investigate or copy a diagnostic summary. Empty sections stay hidden.
+  - **Investigate with** lets you choose an installed agent for a locked session or recent block. The default appears first. Choosing another agent applies only to that investigation. For grouped blocks, the investigation uses the latest event in the group.
+  - **Clear All Alerts** appears below recent blocks and clears the full event history. Session locks stay in place. **More** contains **Refresh** and **Quit Applet**.
 
 ---
 

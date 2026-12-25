@@ -294,14 +294,19 @@ func (e *Engine) resolveIncidentDiagnostic(target InvestigateTarget) (ShareableD
 func BuildInvestigationPrompt(diag ShareableDiagnostic) string {
 	b, _ := json.MarshalIndent(diag, "", "  ")
 	var sb strings.Builder
-	sb.WriteString("Investigate this egress-guard incident and determine whether it was a real sensitive-data protection or a false positive.\n\n")
+	sb.WriteString("Investigate this egress-guard incident and classify it as:\n")
+	sb.WriteString("1) real sensitive-data protection,\n")
+	sb.WriteString("2) rule/policy false positive, or\n")
+	sb.WriteString("3) operational/limit fail-closed block (e.g. timeout, helper error, cap).\n\n")
 	sb.WriteString("Sanitized incident diagnostic (fixed-vocabulary, no raw secrets):\n```json\n")
 	sb.Write(b)
 	sb.WriteString("\n```\n\n")
 	sb.WriteString("Context & constraints:\n")
-	sb.WriteString("- Local egress-guard config: ~/.config/egress-guard/policy.toml; sanitized event log: ~/.cache/egress-guard/events.jsonl (`egress-guard events --json`).\n")
-	sb.WriteString("- Explain what rule or inspection limit triggered and why.\n")
-	sb.WriteString("- If it looks like a false positive, propose a targeted rule fix or operator allowlist step; do NOT modify egress-guard state, unlock sessions, read ~/.config/egress-guard/pii-private.toml, or echo raw secrets.\n")
+	sb.WriteString("- Start from ~/.config/egress-guard/policy.toml and ~/.cache/egress-guard/events.jsonl (`egress-guard events --json`, match by `id` for workspace/session context).\n")
+	sb.WriteString("- Verify the causal mechanism from real evidence (relevant logs, service/runtime health, and source code if available) rather than guessing from the reason code alone.\n")
+	sb.WriteString("- Explain what rule or inspection limit triggered, why it happened, and whether any related failure modes share the same root cause.\n")
+	sb.WriteString("- If a fix is warranted, propose a clean root-cause fix (code, service/config, rule refinement, or `egress-guard allow` only for a fingerprinted rule false positive) rather than a band-aid workaround.\n")
+	sb.WriteString("- Stay strictly read-only until approved: do NOT edit files, modify egress-guard state, unlock sessions, read ~/.config/egress-guard/pii-private.toml, or echo raw secrets.\n")
 	return sb.String()
 }
 
