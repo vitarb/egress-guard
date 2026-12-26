@@ -181,7 +181,11 @@ func searchOperands(cmd string, args []string, words []*syntax.Word, start int) 
 
 func findInvokesCommand(args []string) bool {
 	return slices.ContainsFunc(args, func(s string) bool {
-		return strings.HasPrefix(s, "-exec") || strings.HasPrefix(s, "-ok") || s == "-delete"
+		switch s {
+		case "-exec", "-execdir", "-ok", "-okdir", "-delete":
+			return true
+		}
+		return false
 	})
 }
 

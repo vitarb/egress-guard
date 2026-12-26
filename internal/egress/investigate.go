@@ -305,7 +305,7 @@ func BuildInvestigationPrompt(diag ShareableDiagnostic) string {
 	sb.WriteString("- Start from ~/.config/egress-guard/policy.toml and ~/.cache/egress-guard/events.jsonl (`egress-guard events --json`, match by `id` for workspace/session context).\n")
 	sb.WriteString("- Verify the causal mechanism from real evidence (relevant logs, service/runtime health, and source code if available) rather than guessing from the reason code alone.\n")
 	sb.WriteString("- Explain what rule or inspection limit triggered, why it happened, and whether any related failure modes share the same root cause.\n")
-	sb.WriteString("- If a fix is warranted, propose a clean root-cause fix (code, service/config, rule refinement, or `egress-guard allow` only for a fingerprinted rule false positive) rather than a band-aid workaround.\n")
+	sb.WriteString("- Only clean, general root-cause fixes are accepted: reject band-aid workarounds, one-off substring/path allowlist churn, speculative config knobs, or overfitting to a single alert. If a rare synthetic/test-fixture false positive does not justify weakening or bloating general rules, recommend fixing the fixture or using a scoped `egress-guard allow` instead.\n")
 	sb.WriteString("- Stay strictly read-only until approved: do NOT edit files, modify egress-guard state, unlock sessions, read ~/.config/egress-guard/pii-private.toml, or echo raw secrets.\n")
 	return sb.String()
 }

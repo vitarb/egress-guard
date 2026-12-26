@@ -159,12 +159,33 @@ func TestSensitiveFilePolicyAndTemplates(t *testing.T) {
 	cfg := testConfig(t)
 	eng := NewEngine(cfg)
 
-	for _, blocked := range []string{".env", "sub/.env.local", "/home/user/.ssh/id_ed25519", "/home/user/.pi/agent/auth.json", "/home/user/.config/opencode/service.json", "/home/user/.config/swarm/swarm.toml", "pii-private.toml"} {
+	for _, blocked := range []string{
+		".env",
+		"sub/.env.local",
+		"/home/user/.ssh/id_ed25519",
+		"/home/user/.pi/agent/auth.json",
+		"/home/user/.config/opencode/service.json",
+		"/home/user/.config/swarm/swarm.toml",
+		"/home/user/.local/state/swarm/token",
+		"/home/user/.local/state/swarm/node-token",
+		"/home/user/.local/state/swarm/server/node_tokens.json",
+		"pii-private.toml",
+	} {
 		if f := eng.ScanPathOnly("/repo", blocked, "", ProfileCloudSession); len(f) == 0 {
 			t.Errorf("expected %q to be blocked as sensitive file", blocked)
 		}
 	}
-	for _, allowed := range []string{".env.example", ".env.sample", ".env.template", "/home/user/.ssh/id_ed25519.pub", "README.md"} {
+	for _, allowed := range []string{
+		".env.example",
+		".env.sample",
+		".env.template",
+		"/home/user/.ssh/id_ed25519.pub",
+		"token",
+		"node-token",
+		"server/node_tokens.json",
+		"/home/user/.local/state/swarm/runs/r-1/state.json",
+		"README.md",
+	} {
 		if f := eng.ScanPathOnly("/repo", allowed, "", ProfileCloudSession); len(f) != 0 {
 			t.Errorf("expected %q NOT to be blocked by filename rule, got %+v", allowed, f)
 		}

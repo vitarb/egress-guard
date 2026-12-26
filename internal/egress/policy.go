@@ -118,14 +118,11 @@ func (e *Engine) evaluateTextPolicy(text, cwd, location string, expandJSON bool)
 		return policyOutcome{decision: "allow"}, nil, nil
 	}
 	start := time.Now()
-	scanText := text
-	if expandJSON {
-		scanText = expandJSONTextForScan(text)
-	}
-	findings, err := e.ScanBytes([]byte(scanText), cwd, location, "", ScanOptions{
-		Profile:     ProfileCloudSession,
-		RepoRoot:    cwd,
-		TreatAsText: true,
+	ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
+	defer cancel()
+	findings, err := e.scanTextWithEmbeddedImages(ctx, text, cwd, location, expandJSON, ScanOptions{
+		Profile:  ProfileCloudSession,
+		RepoRoot: cwd,
 	})
 	if err != nil {
 		return policyOutcome{}, nil, err
@@ -210,10 +207,11 @@ func (e *Engine) evaluateLocalTaint(harness, sessionID, cwd, toolName, toolStatu
 	}
 	if strings.TrimSpace(text) != "" {
 		harnessTag := strings.ToLower(strings.ReplaceAll(harness, " ", "-"))
-		if scanned, err := e.ScanBytes([]byte(text), cwd, harnessTag+":taint", "", ScanOptions{
-			Profile:     ProfileCloudSession,
-			RepoRoot:    cwd,
-			TreatAsText: true,
+		ctx, cancel := context.WithTimeout(context.Background(), hookInspectTimeout)
+		defer cancel()
+		if scanned, err := e.scanTextWithEmbeddedImages(ctx, text, cwd, harnessTag+":taint", true, ScanOptions{
+			Profile:  ProfileCloudSession,
+			RepoRoot: cwd,
 		}); err == nil {
 			findings = append(findings, scanned...)
 		}

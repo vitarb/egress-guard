@@ -771,194 +771,197 @@ func (e *Engine) inspectShellNetworkEgressDepth(ctx context.Context, cwd, cmdLin
 		return
 	}
 
-	resolveRelativeGlobs := depth == 0 && strings.ContainsAny(cmdLine, "*?[") && !shellMayChangeDir(prog)
-	inspectSourceNode := func(src syntax.Node) {
-		// Scan literal command text in upstream pipe stage and inspect any local files it reads.
-		var sb strings.Builder
-		_ = syntax.NewPrinter().Print(&sb, src)
-		e.scanStringWithURLDecodeOpts(cwd, "shell-egress-pipe", sb.String(), true, blocked)
-		xargsUpstream := collectXargsUpstreamNodes(src)
-		syntax.Walk(src, func(sub syntax.Node) bool {
-			switch sn := sub.(type) {
-			case *syntax.Redirect:
-				if sn.Word != nil && (sn.Op == syntax.RdrIn || sn.Op == syntax.RdrInOut) {
-					e.checkShellFileArg(ctx, cwd, "", evalShellWord(sn.Word), "shell-egress", shellReadUpload, false, nil, dedup, blocked, incomplete, incompleteReason, diag)
+	hasGlobChars := strings.ContainsAny(cmdLine, "*?[")
+	forEachSequentialUnit(prog, cwd, depth == 0, func(unit syntax.Node, unitCWD string, dirKnown bool) {
+		resolveRelativeGlobs := depth == 0 && hasGlobChars && dirKnown
+		inspectSourceNode := func(src syntax.Node) {
+			// Scan literal command text in upstream pipe stage and inspect any local files it reads.
+			var sb strings.Builder
+			_ = syntax.NewPrinter().Print(&sb, src)
+			e.scanStringWithURLDecodeOpts(unitCWD, "shell-egress-pipe", sb.String(), true, blocked)
+			xargsUpstream := collectXargsUpstreamNodes(src)
+			syntax.Walk(src, func(sub syntax.Node) bool {
+				switch sn := sub.(type) {
+				case *syntax.Redirect:
+					if sn.Word != nil && (sn.Op == syntax.RdrIn || sn.Op == syntax.RdrInOut) {
+						e.checkShellFileArg(ctx, unitCWD, "", evalShellWord(sn.Word), "shell-egress", shellReadUpload, false, nil, dedup, blocked, incomplete, incompleteReason, diag)
+					}
+				case *syntax.CallExpr:
+					if len(sn.Args) == 0 {
+						return true
+					}
+					cb, cargs, tailWords := unwrapShellPrefixesWithWords(sn.Args)
+					if cb == "" {
+						return true
+					}
+					pipedToXargs := xargsUpstream[sn]
+					archiveSkip, archiveIdx, archiveMembers := parseArchiveCmd(cb, cargs)
+					metadataOnly := isMetadataOnlyShellCmd(cb, cargs, pipedToXargs) || archiveSkip
+					for _, item := range shellOperands(cb, cargs, tailWords, pipedToXargs) {
+						if item.keyGenOutput != keyGenNone {
+							if item.keyGenOutput == keyGenPrivateOutput && isStdoutPseudoPath(item.raw) {
+								*blocked = append(*blocked, Finding{
+									RuleID:      "file.key-material",
+									Category:    "secret",
+									Description: "Key-generation command writes private key directly to stdout",
+									Action:      ActionBlock,
+									Profile:     ProfileCloudSession,
+									Location:    "shell-egress",
+									Fingerprint: FingerprintValue("file.key-material", cb+":keyout:"+item.raw),
+									Redacted:    "<REDACTED:CMD>",
+									Source:      "hook",
+								})
+								diag.recordBlock(cb, "", 0, false)
+								continue
+							}
+							if e.canSkipKeyGenOutput(unitCWD, cb, item.raw) {
+								continue
+							}
+						}
+						mode := shellReadUpload
+						if metadataOnly || item.pathOnly {
+							mode = shellReadPathOnly
+						}
+						if mode == shellReadUpload && archiveIdx >= 0 && len(archiveMembers) > 0 && item.argIndex != archiveIdx {
+							// Member operands of unzip/tar name archive entries rather than disk files.
+							mode = shellReadPathOnly
+						}
+						knownDir := (resolveRelativeGlobs && len(sn.Args) == len(cargs)+1) || filepath.IsAbs(item.raw) || strings.HasPrefix(item.raw, "~/")
+						expand := knownDir && item.expand
+						e.checkShellFileArg(ctx, unitCWD, cb, item.raw, "shell-egress", mode, expand, archiveMembers, dedup, blocked, incomplete, incompleteReason, diag)
+					}
 				}
+				return true
+			})
+		}
+
+		syntax.Walk(unit, func(node syntax.Node) bool {
+			switch n := node.(type) {
+			case *syntax.BinaryCmd:
+				if (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && nodeHasOutboundNetworkDepth(n.Y, depth) {
+					inspectSourceNode(n.X)
+				}
+
+			case *syntax.Stmt:
+				for _, r := range n.Redirs {
+					if r.Word == nil {
+						continue
+					}
+					target := evalShellWord(r.Word)
+					if e.isGuardStatePath(unitCWD, target) {
+						addTamperBlock("", "Agent shell command may not access egress-guard state", target)
+					}
+				}
+				// Check input redirects directly attached to a non-loopback network command (e.g. `curl -d @- https://... < secret.txt`).
+				if len(n.Redirs) > 0 && n.Cmd != nil && nodeHasOutboundNetworkDepth(n.Cmd, depth) {
+					for _, r := range n.Redirs {
+						if r.Word != nil && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
+							e.inspectUploadFile(ctx, unitCWD, "", evalShellWord(r.Word), dedup, blocked, incomplete, incompleteReason, diag)
+						}
+					}
+				}
+
 			case *syntax.CallExpr:
-				if len(sn.Args) == 0 {
+				if len(n.Args) == 0 {
 					return true
 				}
-				cb, cargs, tailWords := unwrapShellPrefixesWithWords(sn.Args)
-				if cb == "" {
+				cmdBase, args, tailWords := unwrapShellPrefixesWithWords(n.Args)
+				if cmdBase == "" {
 					return true
 				}
-				pipedToXargs := xargsUpstream[sn]
-				archiveSkip, archiveIdx, archiveMembers := parseArchiveCmd(cb, cargs)
-				metadataOnly := isMetadataOnlyShellCmd(cb, cargs, pipedToXargs) || archiveSkip
-				for _, item := range shellOperands(cb, cargs, tailWords, pipedToXargs) {
-					if item.keyGenOutput != keyGenNone {
-						if item.keyGenOutput == keyGenPrivateOutput && isStdoutPseudoPath(item.raw) {
-							*blocked = append(*blocked, Finding{
-								RuleID:      "file.key-material",
-								Category:    "secret",
-								Description: "Key-generation command writes private key directly to stdout",
-								Action:      ActionBlock,
-								Profile:     ProfileCloudSession,
-								Location:    "shell-egress",
-								Fingerprint: FingerprintValue("file.key-material", cb+":keyout:"+item.raw),
-								Redacted:    "<REDACTED:CMD>",
-								Source:      "hook",
-							})
-							diag.recordBlock(cb, "", 0, false)
+				// Anti-tamper: local models may not clear egress-guard grounding/quarantine/allowlist state.
+				if isGuardTamperSubcmd(cmdBase, args, n.Args) {
+					addTamperBlock(cmdBase, "Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
+					return true
+				}
+				for _, a := range args {
+					if e.isGuardStatePath(unitCWD, a) {
+						addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", a)
+						return true
+					}
+					if _, rhs, ok := strings.Cut(a, "="); ok && e.isGuardStatePath(unitCWD, rhs) {
+						addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", rhs)
+						return true
+					}
+				}
+				// Recurse into nested `sh -c` / `bash -c` / `eval`.
+				if cmdBase == "eval" && len(args) > 0 {
+					e.inspectShellNetworkEgressDepth(ctx, unitCWD, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, diag)
+					return true
+				}
+				if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
+					for i := 0; i < len(args); i++ {
+						if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
+							e.inspectShellNetworkEgressDepth(ctx, unitCWD, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, diag)
+						}
+					}
+					return true
+				}
+
+				// Inline interpreter network exfiltration (python3 -c / node -e / etc.).
+				if codes := inlineCodeArgs(cmdBase, args); len(codes) > 0 {
+
+					for _, code := range codes {
+						if e.inlineCodeTargetsGuardState(unitCWD, code) {
+							addTamperBlock(cmdBase, "Inline script may not access egress-guard state", cmdBase+":tamper")
 							continue
 						}
-						if e.canSkipKeyGenOutput(cwd, cb, item.raw) {
+						if !inlineCodeHasOutboundNetwork(cmdBase, code) {
 							continue
 						}
+						before := len(*blocked)
+						e.scanStringWithURLDecodeOpts(unitCWD, "shell-egress:"+cmdBase, code, true, blocked)
+						if len(*blocked) > before {
+							diag.recordBlock(cmdBase, "", 0, false)
+						}
+						for _, p := range e.inlineReadPaths(unitCWD, code) {
+							e.inspectUploadFile(ctx, unitCWD, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
+						}
 					}
-					mode := shellReadUpload
-					if metadataOnly || item.pathOnly {
-						mode = shellReadPathOnly
+					return true
+				}
+
+				if !directNetworkCommand(cmdBase, args) {
+					return true
+				}
+
+				scanNetworkCall := func(ce *syntax.CallExpr, cb string, cargs []string) {
+					before := len(*blocked)
+					var sb strings.Builder
+					_ = syntax.NewPrinter().Print(&sb, ce)
+					printed := sb.String()
+					e.scanStringWithURLDecodeOpts(unitCWD, "shell-egress:"+cb, printed, true, blocked)
+					joined := cb + " " + strings.Join(cargs, " ")
+					if joined != printed {
+						e.scanStringWithURLDecodeOpts(unitCWD, "shell-egress:"+cb, joined, true, blocked)
 					}
-					if mode == shellReadUpload && archiveIdx >= 0 && len(archiveMembers) > 0 && item.argIndex != archiveIdx {
-						// Member operands of unzip/tar name archive entries rather than disk files.
-						mode = shellReadPathOnly
+					if len(*blocked) > before {
+						diag.recordBlock(cb, "", 0, false)
 					}
-					knownDir := (resolveRelativeGlobs && len(sn.Args) == len(cargs)+1) || filepath.IsAbs(item.raw) || strings.HasPrefix(item.raw, "~/")
-					expand := knownDir && item.expand
-					e.checkShellFileArg(ctx, cwd, cb, item.raw, "shell-egress", mode, expand, archiveMembers, dedup, blocked, incomplete, incompleteReason, diag)
+					syntax.Walk(ce, func(sub syntax.Node) bool {
+						if cs, ok := sub.(*syntax.CmdSubst); ok {
+							inspectSourceNode(cs)
+							return false
+						}
+						return true
+					})
+				}
+
+				scanNetworkCall(n, cmdBase, args)
+				if cmdBase == "scp" || cmdBase == "rsync" {
+					for _, src := range extractTransferSourceEntries(args, tailWords) {
+						knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(src.raw) || strings.HasPrefix(src.raw, "~/")
+						expand := knownDir && src.word != nil && src.word.Lit() == src.raw
+						e.checkShellFileArg(ctx, unitCWD, cmdBase, src.raw, "shell-egress", shellReadUpload, expand, nil, dedup, blocked, incomplete, incompleteReason, diag)
+					}
+					return true
+				}
+
+				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
+					e.inspectUploadFile(ctx, unitCWD, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
 				}
 			}
 			return true
 		})
-	}
-
-	syntax.Walk(prog, func(node syntax.Node) bool {
-		switch n := node.(type) {
-		case *syntax.BinaryCmd:
-			if (n.Op == syntax.Pipe || n.Op == syntax.PipeAll) && nodeHasOutboundNetworkDepth(n.Y, depth) {
-				inspectSourceNode(n.X)
-			}
-
-		case *syntax.Stmt:
-			for _, r := range n.Redirs {
-				if r.Word == nil {
-					continue
-				}
-				target := evalShellWord(r.Word)
-				if e.isGuardStatePath(cwd, target) {
-					addTamperBlock("", "Agent shell command may not access egress-guard state", target)
-				}
-			}
-			// Check input redirects directly attached to a non-loopback network command (e.g. `curl -d @- https://... < secret.txt`).
-			if len(n.Redirs) > 0 && n.Cmd != nil && nodeHasOutboundNetworkDepth(n.Cmd, depth) {
-				for _, r := range n.Redirs {
-					if r.Word != nil && (r.Op == syntax.RdrIn || r.Op == syntax.RdrInOut) {
-						e.inspectUploadFile(ctx, cwd, "", evalShellWord(r.Word), dedup, blocked, incomplete, incompleteReason, diag)
-					}
-				}
-			}
-
-		case *syntax.CallExpr:
-			if len(n.Args) == 0 {
-				return true
-			}
-			cmdBase, args, tailWords := unwrapShellPrefixesWithWords(n.Args)
-			if cmdBase == "" {
-				return true
-			}
-			// Anti-tamper: local models may not clear egress-guard grounding/quarantine/allowlist state.
-			if isGuardTamperSubcmd(cmdBase, args, n.Args) {
-				addTamperBlock(cmdBase, "Agent shell command may not modify egress-guard state ("+args[0]+")", "egress-guard:"+args[0])
-				return true
-			}
-			for _, a := range args {
-				if e.isGuardStatePath(cwd, a) {
-					addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", a)
-					return true
-				}
-				if _, rhs, ok := strings.Cut(a, "="); ok && e.isGuardStatePath(cwd, rhs) {
-					addTamperBlock(cmdBase, "Agent shell command may not access egress-guard state directory", rhs)
-					return true
-				}
-			}
-			// Recurse into nested `sh -c` / `bash -c` / `eval`.
-			if cmdBase == "eval" && len(args) > 0 {
-				e.inspectShellNetworkEgressDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, diag)
-				return true
-			}
-			if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
-				for i := 0; i < len(args); i++ {
-					if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
-						e.inspectShellNetworkEgressDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, diag)
-					}
-				}
-				return true
-			}
-
-			// Inline interpreter network exfiltration (python3 -c / node -e / etc.).
-			if codes := inlineCodeArgs(cmdBase, args); len(codes) > 0 {
-
-				for _, code := range codes {
-					if e.inlineCodeTargetsGuardState(cwd, code) {
-						addTamperBlock(cmdBase, "Inline script may not access egress-guard state", cmdBase+":tamper")
-						continue
-					}
-					if !inlineCodeHasOutboundNetwork(cmdBase, code) {
-						continue
-					}
-					before := len(*blocked)
-					e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cmdBase, code, true, blocked)
-					if len(*blocked) > before {
-						diag.recordBlock(cmdBase, "", 0, false)
-					}
-					for _, p := range e.inlineReadPaths(cwd, code) {
-						e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
-					}
-				}
-				return true
-			}
-
-			if !directNetworkCommand(cmdBase, args) {
-				return true
-			}
-
-			scanNetworkCall := func(ce *syntax.CallExpr, cb string, cargs []string) {
-				before := len(*blocked)
-				var sb strings.Builder
-				_ = syntax.NewPrinter().Print(&sb, ce)
-				printed := sb.String()
-				e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cb, printed, true, blocked)
-				joined := cb + " " + strings.Join(cargs, " ")
-				if joined != printed {
-					e.scanStringWithURLDecodeOpts(cwd, "shell-egress:"+cb, joined, true, blocked)
-				}
-				if len(*blocked) > before {
-					diag.recordBlock(cb, "", 0, false)
-				}
-				syntax.Walk(ce, func(sub syntax.Node) bool {
-					if cs, ok := sub.(*syntax.CmdSubst); ok {
-						inspectSourceNode(cs)
-						return false
-					}
-					return true
-				})
-			}
-
-			scanNetworkCall(n, cmdBase, args)
-			if cmdBase == "scp" || cmdBase == "rsync" {
-				for _, src := range extractTransferSourceEntries(args, tailWords) {
-					knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(src.raw) || strings.HasPrefix(src.raw, "~/")
-					expand := knownDir && src.word != nil && src.word.Lit() == src.raw
-					e.checkShellFileArg(ctx, cwd, cmdBase, src.raw, "shell-egress", shellReadUpload, expand, nil, dedup, blocked, incomplete, incompleteReason, diag)
-				}
-				return true
-			}
-
-			for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-				e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
-			}
-		}
-		return true
 	})
 }

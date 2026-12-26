@@ -180,6 +180,10 @@ func IsSensitiveFilePath(path string, extraGlobs []string) (bool, string, string
 	if strings.Contains(normPath, "/.config/swarm/") && base == "swarm.toml" {
 		return true, "file.swarm-config", "Protected Swarm configuration (swarm.toml)"
 	}
+	if strings.Contains(normPath, "/.local/state/swarm/") &&
+		(base == "token" || base == "node-token" || (strings.Contains(normPath, "/server/") && base == "node_tokens.json")) {
+		return true, "file.swarm-token", "Protected Swarm authentication token"
+	}
 	if (strings.Contains(normPath, "/.bitcoin/wallets/") || (strings.Contains(normPath, "/.bitcoin/") && base == "wallet.dat")) ||
 		strings.Contains(normPath, "/.electrum/wallets/") ||
 		strings.Contains(normPath, "/.ethereum/keystore/") ||

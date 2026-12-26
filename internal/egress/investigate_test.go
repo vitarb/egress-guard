@@ -95,7 +95,13 @@ func TestInvestigatePlanResolutionAndSanitization(t *testing.T) {
 			t.Fatalf("investigation prompt leaked %q: %s", forbidden, plan.Prompt)
 		}
 	}
-	for _, required := range []string{"operational/limit fail-closed block", "causal mechanism", "do NOT edit files"} {
+	for _, required := range []string{
+		"operational/limit fail-closed block",
+		"causal mechanism",
+		"Only clean, general root-cause fixes are accepted",
+		"overfitting to a single alert",
+		"do NOT edit files",
+	} {
 		if !strings.Contains(plan.Prompt, required) {
 			t.Fatalf("investigation prompt missing expected guidance %q: %s", required, plan.Prompt)
 		}

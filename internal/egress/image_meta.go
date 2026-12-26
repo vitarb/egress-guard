@@ -17,13 +17,13 @@ const (
 )
 
 type imageMetaResult struct {
-	TextLines   []string
-	HasGPS      bool
-	GPSDigest   string
-	FrameCount  int
-	MultiFrame  bool
-	Truncated   bool
-	Warnings    []string
+	TextLines  []string
+	HasGPS     bool
+	GPSDigest  string
+	FrameCount int
+	MultiFrame bool
+	Truncated  bool
+	Warnings   []string
 }
 
 // detectImageKind identifies supported raster image formats by magic bytes.
@@ -550,4 +550,192 @@ func parseEXIFTIFF(tiff []byte, res *imageMetaResult, addText func(string, strin
 		res.MultiFrame = true
 		res.FrameCount = pages
 	}
+}
+
+// imageContainerEnd validates raster image structure and returns the exact byte
+// offset where the image container terminates so any appended trailing bytes
+// remain visible to text scanning.
+func imageContainerEnd(kind string, data []byte) (int, bool) {
+	switch kind {
+	case "png":
+		if len(data) < 20 || !bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a}) {
+			return 0, false
+		}
+		pos := 8
+		for chunks := 0; pos+12 <= len(data) && chunks < 65536; chunks++ {
+			clen := uint64(binary.BigEndian.Uint32(data[pos : pos+4]))
+			ctype := string(data[pos+4 : pos+8])
+			next := uint64(pos) + 12 + clen
+			if next > uint64(len(data)) {
+				return 0, false
+			}
+			pos = int(next)
+			if ctype == "IEND" {
+				return pos, clen == 0
+			}
+		}
+		return 0, false
+
+	case "jpeg":
+		if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 || data[2] != 0xff {
+			return 0, false
+		}
+		pos := 2
+		sawSOS := false
+		for segs := 0; pos < len(data) && segs < 65536; segs++ {
+			if data[pos] != 0xff {
+				return 0, false
+			}
+			for pos < len(data) && data[pos] == 0xff {
+				pos++
+			}
+			if pos >= len(data) {
+				return 0, false
+			}
+			marker := data[pos]
+			pos++
+			if marker == 0xd9 { // EOI
+				return pos, sawSOS
+			}
+			if marker == 0x00 {
+				return 0, false
+			}
+			if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+				continue
+			}
+			if pos+2 > len(data) {
+				return 0, false
+			}
+			segLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
+			if segLen < 2 || pos+segLen > len(data) {
+				return 0, false
+			}
+			pos += segLen
+			if marker == 0xda { // SOS
+				sawSOS = true
+				for pos < len(data) {
+					idx := bytes.IndexByte(data[pos:], 0xff)
+					if idx < 0 {
+						return 0, false
+					}
+					pos += idx
+					ffStart := pos
+					for pos < len(data) && data[pos] == 0xff {
+						pos++
+					}
+					if pos >= len(data) {
+						return 0, false
+					}
+					next := data[pos]
+					if next == 0x00 || (next >= 0xd0 && next <= 0xd7) {
+						pos++
+						continue
+					}
+					pos = ffStart
+					break
+				}
+			}
+		}
+		return 0, false
+
+	case "webp":
+		if len(data) < 12 || !bytes.Equal(data[:4], []byte("RIFF")) || !bytes.Equal(data[8:12], []byte("WEBP")) {
+			return 0, false
+		}
+		size := uint64(binary.LittleEndian.Uint32(data[4:8]))
+		if size < 4 {
+			return 0, false
+		}
+		end := 8 + size
+		if size%2 == 1 && end < uint64(len(data)) {
+			end++
+		}
+		if end > uint64(len(data)) {
+			return 0, false
+		}
+		return int(end), true
+
+	case "gif":
+		if len(data) < 14 || (!bytes.Equal(data[:6], []byte("GIF87a")) && !bytes.Equal(data[:6], []byte("GIF89a"))) {
+			return 0, false
+		}
+		pos := 13
+		if data[10]&0x80 != 0 {
+			pos += 3 * (1 << ((data[10] & 0x07) + 1))
+		}
+		if pos > len(data) {
+			return 0, false
+		}
+		frames := 0
+		for steps := 0; pos < len(data) && steps < 65536; steps++ {
+			b := data[pos]
+			pos++
+			switch b {
+			case 0x3b: // Trailer
+				return pos, frames > 0
+			case 0x2c: // Image Descriptor
+				frames++
+				if pos+9 > len(data) {
+					return 0, false
+				}
+				ipacked := data[pos+8]
+				pos += 9
+				if ipacked&0x80 != 0 {
+					pos += 3 * (1 << ((ipacked & 0x07) + 1))
+				}
+				if pos >= len(data) {
+					return 0, false
+				}
+				pos++ // LZW minimum code size
+				for {
+					if pos >= len(data) {
+						return 0, false
+					}
+					subLen := int(data[pos])
+					pos++
+					if subLen == 0 {
+						break
+					}
+					if pos+subLen > len(data) {
+						return 0, false
+					}
+					pos += subLen
+				}
+			case 0x21: // Extension
+				if pos >= len(data) {
+					return 0, false
+				}
+				pos++ // label
+				for {
+					if pos >= len(data) {
+						return 0, false
+					}
+					subLen := int(data[pos])
+					pos++
+					if subLen == 0 {
+						break
+					}
+					if pos+subLen > len(data) {
+						return 0, false
+					}
+					pos += subLen
+				}
+			default:
+				return 0, false
+			}
+		}
+		return 0, false
+
+	case "bmp":
+		if len(data) < 14 || data[0] != 'B' || data[1] != 'M' {
+			return 0, false
+		}
+		bfSize := uint64(binary.LittleEndian.Uint32(data[2:6]))
+		bfOffBits := uint64(binary.LittleEndian.Uint32(data[10:14]))
+		if bfOffBits < 14 || bfSize < bfOffBits || bfSize > uint64(len(data)) {
+			return 0, false
+		}
+		return int(bfSize), true
+	}
+	return 0, false
 }

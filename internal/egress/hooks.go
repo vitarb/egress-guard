@@ -1064,39 +1064,53 @@ func summarizeFindings(findings []Finding) string {
 }
 
 // expandSimpleBraces expands bounded bash brace expressions like `.e{n,}v` -> [".env", ".ev"]
-// (max 16 expansions to prevent brace-bomb amplification).
-func expandSimpleBraces(s string) []string {
+// (max 16 expansions to prevent brace-bomb amplification). Reports complete=false when
+// expansion was truncated at the cap or encountered unsupported brace syntax (e.g. `{a..z}`).
+func expandSimpleBraces(s string) ([]string, bool) {
 	open := strings.IndexByte(s, '{')
 	if open < 0 {
-		return []string{s}
+		return []string{s}, true
 	}
 	closeIdx := strings.IndexByte(s[open+1:], '}')
 	if closeIdx < 0 {
-		return []string{s}
+		return []string{s}, false
 	}
 	closePos := open + 1 + closeIdx
 	inner := s[open+1 : closePos]
 	if !strings.Contains(inner, ",") {
-		return []string{s}
+		if strings.Contains(inner, "..") {
+			return []string{s}, false
+		}
+		return []string{s}, true
 	}
 	prefix := s[:open]
 	suffix := s[closePos+1:]
 	parts := strings.Split(inner, ",")
-	out := make([]string, 0, len(parts))
+	out := make([]string, 0, min(len(parts), 16))
+	complete := true
 	for _, p := range parts {
+		if len(out) >= 16 {
+			complete = false
+			break
+		}
 		cand := prefix + p + suffix
-		if strings.Contains(cand, "{") && len(out) < 16 {
-			for _, sub := range expandSimpleBraces(cand) {
+		if strings.Contains(cand, "{") {
+			subList, subComplete := expandSimpleBraces(cand)
+			if !subComplete {
+				complete = false
+			}
+			for _, sub := range subList {
 				if len(out) >= 16 {
+					complete = false
 					break
 				}
 				out = append(out, sub)
 			}
-		} else if len(out) < 16 {
+		} else {
 			out = append(out, cand)
 		}
 	}
-	return out
+	return out, complete
 }
 
 // evalShellWord reconstructs an unquoted shell word (evaluating quotes like `.e""nv` -> `.env`,
@@ -1425,7 +1439,19 @@ func (e *Engine) checkShellFileArg(ctx context.Context, cwd, cmdBase, rawArg, lo
 		}
 	}
 	beforeBlocked := len(*blocked)
-	for _, expanded := range expandSimpleBraces(rawArg) {
+	expandedList, bracesComplete := expandSimpleBraces(rawArg)
+	if !bracesComplete {
+		collapsed := collapseBracesToWildcard(rawArg)
+		if sensitive, _ := matchesSensitiveGlob(collapsed, e.Cfg.Policy.ExtraSensitiveFileGlobs); sensitive || readMode == shellReadUpload {
+			*incomplete = true
+			if *incompleteReason == "" {
+				*incompleteReason = "Could not resolve the shell wildcard within inspection limits."
+			}
+			diag.recordIncomplete(ReasonShellGlobUnresolved, cmdBase, sanitizeTargetExt(collapsed), 0, false)
+			return
+		}
+	}
+	for _, expanded := range expandedList {
 		sensitive, desc := matchesSensitiveGlob(expanded, e.Cfg.Policy.ExtraSensitiveFileGlobs)
 		uploadGlob := readMode == shellReadUpload && expandGlob && strings.ContainsAny(expanded, "*?[")
 		if !sensitive && !uploadGlob {
@@ -1434,7 +1460,7 @@ func (e *Engine) checkShellFileArg(ctx context.Context, cwd, cmdBase, rawArg, lo
 		}
 		var paths []string
 		resolvedCleanly := false
-		if expandGlob && expanded == rawArg && !(sensitive && filepath.Base(expanded) == "*") {
+		if expandGlob && bracesComplete && !strings.ContainsAny(expanded, "{}") && !(sensitive && filepath.Base(expanded) == "*") {
 			paths, resolvedCleanly = concreteGlobMatches(ctx, cwd, expanded)
 		}
 		basePat := strings.ToLower(filepath.Base(expanded))
@@ -1479,10 +1505,37 @@ func (e *Engine) checkShellFileArg(ctx context.Context, cwd, cmdBase, rawArg, lo
 	}
 }
 
-// Functions and loops can execute a glob after a directory change that appears
-// later in the syntax tree. Check the whole program before resolving any glob.
-func shellMayChangeDir(prog *syntax.File) bool {
-	for node := range syntax.Preorder(prog) {
+func collapseBracesToWildcard(s string) string {
+	var sb strings.Builder
+	sb.Grow(len(s))
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '{':
+			if depth == 0 {
+				sb.WriteByte('*')
+			}
+			depth++
+		case '}':
+			if depth > 0 {
+				depth--
+			} else {
+				sb.WriteByte('}')
+			}
+		default:
+			if depth == 0 {
+				sb.WriteByte(s[i])
+			}
+		}
+	}
+	return sb.String()
+}
+
+func nodeMayChangeDir(root syntax.Node) bool {
+	if root == nil {
+		return false
+	}
+	for node := range syntax.Preorder(root) {
 		call, ok := node.(*syntax.CallExpr)
 		if !ok {
 			continue
@@ -1494,6 +1547,188 @@ func shellMayChangeDir(prog *syntax.File) bool {
 		}
 	}
 	return false
+}
+
+func progHasUnsafeDirState(prog *syntax.File) bool {
+	if os.Getenv("CDPATH") != "" {
+		return true
+	}
+	hasFunc := false
+	hasDirChange := false
+	for node := range syntax.Preorder(prog) {
+		switch n := node.(type) {
+		case *syntax.FuncDecl:
+			hasFunc = true
+		case *syntax.Assign:
+			if n.Name != nil && n.Name.Value == "CDPATH" {
+				return true
+			}
+		case *syntax.CallExpr:
+			cmd, _ := unwrapShellCommandWords(n.Args)
+			switch cmd {
+			case "cd", "pushd", "popd", "source", ".", "eval":
+				hasDirChange = true
+			}
+		}
+	}
+	return hasFunc && hasDirChange
+}
+
+func staticCDLiteral(w *syntax.Word) (string, bool) {
+	if w == nil || len(w.Parts) == 0 {
+		return "", false
+	}
+	var sb strings.Builder
+	for _, part := range w.Parts {
+		switch p := part.(type) {
+		case *syntax.Lit:
+			if strings.ContainsAny(p.Value, "*?[$`") {
+				return "", false
+			}
+			sb.WriteString(p.Value)
+		case *syntax.SglQuoted:
+			sb.WriteString(p.Value)
+		case *syntax.DblQuoted:
+			for _, sub := range p.Parts {
+				lit, ok := sub.(*syntax.Lit)
+				if !ok {
+					return "", false
+				}
+				sb.WriteString(lit.Value)
+			}
+		default:
+			return "", false
+		}
+	}
+	return sb.String(), true
+}
+
+// resolveStaticCD computes the directory after a plain literal top-level `cd [target]`,
+// failing closed on flags, dynamic targets, nonexistent directories, or `..` traversals
+// where logical and physical paths diverge across a symlink.
+func resolveStaticCD(curDir string, dirKnown bool, args []*syntax.Word) (string, bool) {
+	if len(args) > 0 && args[0].Lit() == "--" {
+		args = args[1:]
+	}
+	if len(args) > 1 {
+		return "", false
+	}
+	var target string
+	if len(args) == 0 {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return "", false
+		}
+		target = home
+	} else {
+		lit, ok := staticCDLiteral(args[0])
+		if !ok || lit == "" || lit == "-" || strings.HasPrefix(lit, "-") {
+			return "", false
+		}
+		if lit == "~" {
+			home, err := os.UserHomeDir()
+			if err != nil || !filepath.IsAbs(home) {
+				return "", false
+			}
+			target = home
+		} else if strings.HasPrefix(lit, "~/") {
+			target = expandUserPath(lit)
+		} else if strings.HasPrefix(lit, "~") {
+			return "", false
+		} else {
+			target = lit
+		}
+	}
+
+	var nextDir string
+	if filepath.IsAbs(target) {
+		nextDir = filepath.Clean(target)
+	} else {
+		if !dirKnown || !filepath.IsAbs(curDir) {
+			return "", false
+		}
+		nextDir = filepath.Clean(filepath.Join(curDir, target))
+	}
+
+	if strings.Contains(filepath.ToSlash(target), "..") {
+		physLogical, err1 := filepath.EvalSymlinks(nextDir)
+		if err1 != nil {
+			return "", false
+		}
+		physical := nextDir
+		if !filepath.IsAbs(target) {
+			physStart, err2 := filepath.EvalSymlinks(curDir)
+			if err2 != nil {
+				return "", false
+			}
+			physical = filepath.Clean(filepath.Join(physStart, target))
+		}
+		physPhysical, err3 := filepath.EvalSymlinks(physical)
+		if err3 != nil || physLogical != physPhysical {
+			return "", false
+		}
+	}
+
+	info, err := os.Stat(nextDir)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	return nextDir, true
+}
+
+// forEachSequentialUnit walks top-level `;` and `&&` statements in execution order,
+// tracking only plain literal `cd` transitions and failing closed (`dirKnown=false`)
+// on any loop, branch, subshell, function, dynamic `cd`, or `pushd`/`popd`/`source`/`eval`.
+func forEachSequentialUnit(prog *syntax.File, startCWD string, trackCD bool, fn func(unit syntax.Node, unitCWD string, dirKnown bool)) {
+	if !trackCD || progHasUnsafeDirState(prog) {
+		fn(prog, startCWD, trackCD && !nodeMayChangeDir(prog))
+		return
+	}
+	var units []*syntax.Stmt
+	var flatten func(s *syntax.Stmt)
+	flatten = func(s *syntax.Stmt) {
+		if s == nil {
+			return
+		}
+		if !s.Background && !s.Negated && !s.Coprocess && len(s.Redirs) == 0 {
+			if bc, ok := s.Cmd.(*syntax.BinaryCmd); ok && bc.Op == syntax.AndStmt {
+				flatten(bc.X)
+				flatten(bc.Y)
+				return
+			}
+		}
+		units = append(units, s)
+	}
+	for _, st := range prog.Stmts {
+		flatten(st)
+	}
+
+	curDir := startCWD
+	dirKnown := filepath.IsAbs(startCWD)
+	for _, unit := range units {
+		if !unit.Background && !unit.Negated && !unit.Coprocess && len(unit.Redirs) == 0 {
+			if call, ok := unit.Cmd.(*syntax.CallExpr); ok && len(call.Assigns) == 0 && len(call.Args) > 0 && call.Args[0].Lit() == "cd" {
+				fn(unit, curDir, dirKnown)
+				if next, ok := resolveStaticCD(curDir, dirKnown, call.Args[1:]); ok {
+					curDir = next
+					dirKnown = true
+				} else {
+					curDir = startCWD
+					dirKnown = false
+				}
+				continue
+			}
+		}
+		if nodeMayChangeDir(unit) {
+			dirKnown = false
+			curDir = startCWD
+		}
+		effectiveCWD := startCWD
+		if dirKnown {
+			effectiveCWD = curDir
+		}
+		fn(unit, effectiveCWD, dirKnown)
+	}
 }
 
 // inspectShellCommand parses a shell command using mvdan.cc/sh/v3/syntax so actual command names,
@@ -1528,13 +1763,6 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		})
 		diag.recordBlock(cmdBase, sanitizeTargetExt(raw), 0, false)
 	}
-	checkFileArg := func(cmdBase, rawArg string, checkContainers, expandGlob bool, archiveMembers []string) {
-		mode := shellReadPathOnly
-		if checkContainers {
-			mode = shellReadContainer
-		}
-		e.checkShellFileArg(ctx, cwd, cmdBase, rawArg, "shell-command", mode, expandGlob, archiveMembers, dedup, blocked, incomplete, incompleteReason, diag)
-	}
 
 	parser := syntax.NewParser(syntax.Variant(syntax.LangBash))
 	prog, err := parser.Parse(strings.NewReader(cmdLine), "cmd")
@@ -1546,118 +1774,128 @@ func (e *Engine) inspectShellCommandDepth(ctx context.Context, cwd, cmdLine stri
 		return
 	}
 
-	resolveRelativeGlobs := depth == 0 && strings.ContainsAny(cmdLine, "*?[") && !shellMayChangeDir(prog)
+	hasGlobChars := strings.ContainsAny(cmdLine, "*?[")
 	xargsUpstream := collectXargsUpstreamNodes(prog)
 	pipedOrSubst := collectPipedOrSubstNodes(prog)
-	syntax.Walk(prog, func(node syntax.Node) bool {
-		switch n := node.(type) {
-		case *syntax.Redirect:
-			if n.Word != nil {
-				// Only inspect container contents on input redirects (< / <>), never output redirects (> / >>).
-				isInputRedir := n.Op == syntax.RdrIn || n.Op == syntax.RdrInOut
-				checkFileArg("", evalShellWord(n.Word), isInputRedir, false, nil)
+	forEachSequentialUnit(prog, cwd, depth == 0, func(unit syntax.Node, unitCWD string, dirKnown bool) {
+		resolveRelativeGlobs := depth == 0 && hasGlobChars && dirKnown
+		checkFileArg := func(cmdBase, rawArg string, checkContainers, expandGlob bool, archiveMembers []string) {
+			mode := shellReadPathOnly
+			if checkContainers {
+				mode = shellReadContainer
 			}
-			if n.Hdoc != nil {
-				return false
-			}
-
-		case *syntax.CallExpr:
-			if len(n.Args) == 0 {
-				return true
-			}
-			cmdBase, args, tailWords := unwrapShellPrefixesWithWords(n.Args)
-			if cmdBase == "" {
-				return true
-			}
-			// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
-			if cmdBase == "eval" && len(args) > 0 {
-				e.inspectShellCommandDepth(ctx, cwd, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, diag)
-				return true
-			}
-			if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
-				for i := 0; i < len(args); i++ {
-					if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
-						e.inspectShellCommandDepth(ctx, cwd, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, diag)
-					}
-				}
-			}
-
-			if isGuardTamperSubcmd(cmdBase, args, n.Args) {
-				addShellBlock(cmdBase, "shell.guard-tamper", "Agent shell command may not modify egress-guard allowlist or session locks ("+args[0]+")", "egress-guard:"+args[0])
-				return true
-			}
-
-			if codes := inlineCodeArgs(cmdBase, args); len(codes) > 0 {
-
-				for _, code := range codes {
-					lowCode := strings.ToLower(code)
-					if strings.Contains(lowCode, "/proc/self/environ") || strings.Contains(lowCode, "/proc/thread-self/environ") {
-						addShellBlock(cmdBase, "file.proc-environ", "Inline script accesses /proc/*/environ", "/proc/self/environ")
-					}
-					if e.inlineCodeTargetsGuardState(cwd, code) {
-						addShellBlock(cmdBase, "shell.guard-tamper", "Inline script may not access egress-guard state", cmdBase+":tamper")
-					}
-					for _, p := range e.inlineReadPaths(cwd, code) {
-						checkFileArg(cmdBase, p, true, false, nil)
-					}
-				}
-			}
-
-			// Inspect explicit curl/wget file-upload flags (-F file=@path, -T path, --data-binary @path, --post-file).
-			if cmdBase == "curl" || cmdBase == "wget" {
-				for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
-					e.inspectUploadFile(ctx, cwd, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
-				}
-				return true
-			}
-
-			// Inspect local source files passed to scp/rsync uploads (plain text, docs, archives, or media).
-			if cmdBase == "scp" || cmdBase == "rsync" {
-				for _, src := range extractTransferSourceEntries(args, tailWords) {
-					knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(src.raw) || strings.HasPrefix(src.raw, "~/")
-					expand := knownDir && src.word != nil && src.word.Lit() == src.raw
-					e.checkShellFileArg(ctx, cwd, cmdBase, src.raw, "shell-command", shellReadUpload, expand, nil, dedup, blocked, incomplete, incompleteReason, diag)
-				}
-				return true
-			}
-			pipedToXargs := xargsUpstream[n]
-			if cmdBase == "git" && isGitCheckIgnore(args) && !pipedOrSubst[n] {
-				for _, a := range args {
-					if e.isGuardStatePath(cwd, a) {
-						addShellBlock(cmdBase, "shell.guard-tamper", "Agent shell command may not access egress-guard state", a)
-					}
-				}
-				return true
-			}
-			archiveSkipContent, archiveIdx, archiveMembers := parseArchiveCmd(cmdBase, args)
-
-			cmdReadsContainers := (isContainerReadingCmd(cmdBase) && !archiveSkipContent) || isPythonArchiveModule(cmdBase, args)
-			for _, item := range shellOperands(cmdBase, args, tailWords, pipedToXargs) {
-				if item.keyGenOutput != keyGenNone {
-					if item.keyGenOutput == keyGenPrivateOutput && isStdoutPseudoPath(item.raw) {
-						addShellBlock(cmdBase, "file.key-material", "Key-generation command writes private key directly to stdout", cmdBase+":keyout:"+item.raw)
-						continue
-					}
-					if e.canSkipKeyGenOutput(cwd, cmdBase, item.raw) {
-						continue
-					}
-				}
-				knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(item.raw) || strings.HasPrefix(item.raw, "~/")
-				expand := knownDir && item.expand
-				checkContainers := cmdReadsContainers && !item.pathOnly
-				var memberFilter []string
-				if checkContainers && archiveIdx >= 0 {
-					if item.argIndex == archiveIdx {
-						memberFilter = archiveMembers
-					} else if len(archiveMembers) > 0 {
-						// Member operands of unzip/tar name archive entries rather than disk containers.
-						checkContainers = false
-					}
-				}
-				checkFileArg(cmdBase, item.raw, checkContainers, expand, memberFilter)
-			}
+			e.checkShellFileArg(ctx, unitCWD, cmdBase, rawArg, "shell-command", mode, expandGlob, archiveMembers, dedup, blocked, incomplete, incompleteReason, diag)
 		}
-		return true
+		syntax.Walk(unit, func(node syntax.Node) bool {
+			switch n := node.(type) {
+			case *syntax.Redirect:
+				if n.Word != nil {
+					// Only inspect container contents on input redirects (< / <>), never output redirects (> / >>).
+					isInputRedir := n.Op == syntax.RdrIn || n.Op == syntax.RdrInOut
+					checkFileArg("", evalShellWord(n.Word), isInputRedir, false, nil)
+				}
+				if n.Hdoc != nil {
+					return false
+				}
+
+			case *syntax.CallExpr:
+				if len(n.Args) == 0 {
+					return true
+				}
+				cmdBase, args, tailWords := unwrapShellPrefixesWithWords(n.Args)
+				if cmdBase == "" {
+					return true
+				}
+				// Recursively inspect nested `bash/sh/zsh -c '...'` and `eval '...'` strings.
+				if cmdBase == "eval" && len(args) > 0 {
+					e.inspectShellCommandDepth(ctx, unitCWD, strings.Join(args, " "), depth+1, dedup, blocked, incomplete, incompleteReason, diag)
+					return true
+				}
+				if cmdBase == "sh" || cmdBase == "bash" || cmdBase == "zsh" || cmdBase == "dash" || cmdBase == "ksh" {
+					for i := 0; i < len(args); i++ {
+						if (args[i] == "-c" || args[i] == "-lc" || args[i] == "-ec") && i+1 < len(args) {
+							e.inspectShellCommandDepth(ctx, unitCWD, args[i+1], depth+1, dedup, blocked, incomplete, incompleteReason, diag)
+						}
+					}
+				}
+
+				if isGuardTamperSubcmd(cmdBase, args, n.Args) {
+					addShellBlock(cmdBase, "shell.guard-tamper", "Agent shell command may not modify egress-guard allowlist or session locks ("+args[0]+")", "egress-guard:"+args[0])
+					return true
+				}
+
+				if codes := inlineCodeArgs(cmdBase, args); len(codes) > 0 {
+
+					for _, code := range codes {
+						lowCode := strings.ToLower(code)
+						if strings.Contains(lowCode, "/proc/self/environ") || strings.Contains(lowCode, "/proc/thread-self/environ") {
+							addShellBlock(cmdBase, "file.proc-environ", "Inline script accesses /proc/*/environ", "/proc/self/environ")
+						}
+						if e.inlineCodeTargetsGuardState(unitCWD, code) {
+							addShellBlock(cmdBase, "shell.guard-tamper", "Inline script may not access egress-guard state", cmdBase+":tamper")
+						}
+						for _, p := range e.inlineReadPaths(unitCWD, code) {
+							checkFileArg(cmdBase, p, true, false, nil)
+						}
+					}
+				}
+
+				// Inspect explicit curl/wget file-upload flags (-F file=@path, -T path, --data-binary @path, --post-file).
+				if cmdBase == "curl" || cmdBase == "wget" {
+					for _, p := range extractCurlAndWgetUploadPaths(cmdBase, args) {
+						e.inspectUploadFile(ctx, unitCWD, cmdBase, p, dedup, blocked, incomplete, incompleteReason, diag)
+					}
+					return true
+				}
+
+				// Inspect local source files passed to scp/rsync uploads (plain text, docs, archives, or media).
+				if cmdBase == "scp" || cmdBase == "rsync" {
+					for _, src := range extractTransferSourceEntries(args, tailWords) {
+						knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(src.raw) || strings.HasPrefix(src.raw, "~/")
+						expand := knownDir && src.word != nil && src.word.Lit() == src.raw
+						e.checkShellFileArg(ctx, unitCWD, cmdBase, src.raw, "shell-command", shellReadUpload, expand, nil, dedup, blocked, incomplete, incompleteReason, diag)
+					}
+					return true
+				}
+				pipedToXargs := xargsUpstream[n]
+				if cmdBase == "git" && isGitCheckIgnore(args) && !pipedOrSubst[n] {
+					for _, a := range args {
+						if e.isGuardStatePath(unitCWD, a) {
+							addShellBlock(cmdBase, "shell.guard-tamper", "Agent shell command may not access egress-guard state", a)
+						}
+					}
+					return true
+				}
+				archiveSkipContent, archiveIdx, archiveMembers := parseArchiveCmd(cmdBase, args)
+
+				cmdReadsContainers := (isContainerReadingCmd(cmdBase) && !archiveSkipContent) || isPythonArchiveModule(cmdBase, args)
+				for _, item := range shellOperands(cmdBase, args, tailWords, pipedToXargs) {
+					if item.keyGenOutput != keyGenNone {
+						if item.keyGenOutput == keyGenPrivateOutput && isStdoutPseudoPath(item.raw) {
+							addShellBlock(cmdBase, "file.key-material", "Key-generation command writes private key directly to stdout", cmdBase+":keyout:"+item.raw)
+							continue
+						}
+						if e.canSkipKeyGenOutput(unitCWD, cmdBase, item.raw) {
+							continue
+						}
+					}
+					knownDir := (resolveRelativeGlobs && len(n.Args) == len(args)+1) || filepath.IsAbs(item.raw) || strings.HasPrefix(item.raw, "~/")
+					expand := knownDir && item.expand
+					checkContainers := cmdReadsContainers && !item.pathOnly
+					var memberFilter []string
+					if checkContainers && archiveIdx >= 0 {
+						if item.argIndex == archiveIdx {
+							memberFilter = archiveMembers
+						} else if len(archiveMembers) > 0 {
+							// Member operands of unzip/tar name archive entries rather than disk containers.
+							checkContainers = false
+						}
+					}
+					checkFileArg(cmdBase, item.raw, checkContainers, expand, memberFilter)
+				}
+			}
+			return true
+		})
 	})
 }
 
